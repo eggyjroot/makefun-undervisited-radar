@@ -35,10 +35,12 @@ the week looks like a no-breakout week.
   a depth-3 regression on log future visits), each Platt-calibrated on
   grouped leave-one-snapshot-out predictions and combined by a stacked
   logistic layer. The ensemble and its calibration were selected by
-  grouped cross-validation (63/69 hidden-style points: 2 points per
-  passed 0.2/0.4/0.6 bar on breakout weeks, 5 per correctly empty
-  no-breakout week). Fitted weights are embedded as compact literals in
-  `main.py`.
+  grouped leave-one-snapshot-out cross-validation (19/69 hidden-style
+  points out-of-fold: 2 points per passed 0.2/0.4/0.6 bar on breakout
+  weeks, 5 per correctly empty no-breakout week; the shipped model is
+  then refit on all 12 snapshots, and on those practice snapshots it
+  passes the 0.4 bar on every case). Fitted weights are embedded as
+  compact literals in `main.py`.
 - **List selection:** candidates are ranked by breakout probability, then
   the list length (0–10) is chosen by an exact expected-points optimizer:
   for each length it enumerates pick outcomes, folds in a

@@ -22,8 +22,6 @@ pick outcomes. Standard library only; deterministic.
 """
 import json, math, os, sys
 
-import math
-
 def _mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
