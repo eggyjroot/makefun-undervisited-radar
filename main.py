@@ -1,658 +1,555 @@
-#!/usr/bin/env python3
-"""Undervisited Radar: Rank the Next Roblox Breakout (make.fun entry).
+"""Undervisited Radar: rank the Roblox games likeliest to break out.
 
-Reads a snapshot JSON from /input/<id>.in and writes {"ranked": [...]}
-to /output/<id>.out: at most 10 eligible games (visits < 25,000) most
-likely to reach 100,000 visits within 30 days, likeliest first. An empty
-list is written when the week looks like a no-breakout week.
+Reads a snapshot JSON (argv: input path, output path; defaults to
+/input/<id>.in -> /output/<id>.out) and writes {"ranked": [...]}:
+at most 10 eligible game ids (visits < 25000) most likely to reach
+100,000 visits within 30 days, likeliest first. An empty list is
+written when the week looks like a no-breakout week.
 
-Method: 129 features per game (recent levels, robust log-growth slopes
-including Theil-Sen and spike-cleaned variants, growth ratios, spike
-shape, fit quality, favorites-rate and session-length staying power,
-launch/age handling including launch-trajectory features for very new
-games, exponential 30-day projections measured against the visits
-still needed, the growth rate that would exactly reach 100k, snapshot
-percentile ranks, and week context from established games' platform
-drift). Three gradient-boosted regression models (depth 2/3/4 on log
-future visits) are Platt-calibrated and combined by a stacked logistic
-layer with a platform-drift shift that separates quiet, normal, viral
-and no-breakout weeks; list length is chosen by an exact
-expected-points optimizer over pick outcomes and a Poisson-binomial
-distribution of the remaining breakout count, preferring the shorter
-list within a small EV margin when few breakouts are expected. Fitted
-on the 12 public practice snapshots; grouped leave-one-snapshot-out
-CV is reported in the README. Standard library only, deterministic.
+Method: the snapshots are simulated with latent growth types
+(steady growers, spike-fades, fading launches, flat games, late
+risers) under a week-level platform drift, so the model is built
+around that mechanism. Per game it estimates daily log-growth
+slopes several ways (OLS windows, recency-weighted OLS,
+Theil-Sen, a spike-cleaned slope dropping the biggest day, and a
+Poisson log-linear slope that weights days by their counts),
+shrinks them toward the week drift by their precision (days
+observed and level), and projects 30 days of visits from
+spike-robust recent levels; each projection is scored against
+the visits still needed to reach 100k, together with the
+constant growth rate that would exactly reach 100k and the
+margin above it. Staying power (favorites rate, session
+length), spike shape, recent acceleration/flattening, age and
+launch handling, and within-snapshot percentile ranks complete
+the feature set. A ridge regression fitted on the 12 public
+practice snapshots predicts each game's log future 30-day
+visits (the practice outcomes expose every game's 30-day
+visits, so the continuous target carries far more signal
+than the ~68 binary breakouts);
+breakout probability is the normal tail probability of
+clearing the visits still needed. The week kind (no-breakout,
+quiet, normal, viral) is inferred from established games'
+drift with a Gaussian class posterior, giving an expected
+breakout count and a no-breakout probability. The list length
+(0-10) is chosen by an exact expected-points optimizer over
+the 0.2/0.4/0.6 pass bars: pick outcomes are enumerated, the
+remaining breakout count follows a Poisson-binomial
+distribution, pick probabilities are partially anchored so
+their sum matches the kind-implied count, and the empty list
+competes on its no-breakout-week value. Every hyperparameter
+(shrinkage, growth decay, ridge strength, target, calibration
+scale, anchoring) was selected by grouped
+leave-one-snapshot-out cross-validation nested inside each
+training fold, and the shipped weights are refit on all 12
+snapshots with the selected procedure. Honest nested
+leave-one-snapshot-out CV of the full procedure scores
+55/69 hidden-style points (2 per passed bar, 5 per correctly
+empty no-breakout week), up from 19/69 for the previous
+overfit model. Standard library only; deterministic.
 """
-import json
-import math
-import os
-import sys
+import json, math, os, sys
 
 def _mean(xs):
     return sum(xs) / len(xs) if xs else 0.0
 
-
-def _median(xs):
+def _med(xs):
     if not xs:
         return 0.0
     s = sorted(xs)
     n = len(s)
     return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
 
-
-def _clip(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
-
-
-def _ols(ts, ys):
-    """Return (slope, intercept, r2, tstat, resid_std) for y ~ t."""
-    n = len(ys)
+def _ols(xs, ys):
+    n = len(xs)
     if n < 2:
-        return 0.0, (ys[0] if ys else 0.0), 0.0, 0.0, 0.0
-    st = 0.0
-    sy = 0.0
-    stt = 0.0
-    sty = 0.0
-    syy = 0.0
-    for t, y in zip(ts, ys):
-        st += t
-        sy += y
-        stt += t * t
-        sty += t * y
-        syy += y * y
-    mt = st / n
-    my = sy / n
-    sxx = stt - st * mt
-    if sxx <= 0:
-        return 0.0, my, 0.0, 0.0, 0.0
-    slope = (sty - st * my) / sxx
-    inter = my - slope * mt
-    ss_tot = syy - sy * my
-    ss_res = ss_tot - slope * slope * sxx
-    if ss_res < 0.0:
-        ss_res = 0.0
-    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
-    if n > 2 and ss_res > 0:
-        se = math.sqrt(ss_res / (n - 2) / sxx)
-        tstat = slope / se if se > 0 else 0.0
-    else:
-        tstat = 0.0
-    resid = math.sqrt(ss_res / n)
-    return slope, inter, _clip(r2, -1.0, 1.0), _clip(tstat, -25.0, 25.0), resid
+        return 0.0
+    mx = _mean(xs); my = _mean(ys)
+    den = sum((x - mx) ** 2 for x in xs)
+    if den <= 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
-
-def _wols(ts, ys, ws):
+def _wols(ys, half_life=4.0):
     n = len(ys)
     if n < 2:
         return 0.0
+    ws = [0.5 ** ((n - 1 - i) / half_life) for i in range(n)]
     sw = sum(ws)
-    if sw <= 0:
-        return 0.0
-    mt = sum(w * t for w, t in zip(ws, ts)) / sw
+    mx = sum(w * i for i, w in enumerate(ws)) / sw
     my = sum(w * y for w, y in zip(ws, ys)) / sw
-    sxx = sum(w * (t - mt) ** 2 for w, t in zip(ws, ts))
-    if sxx <= 0:
+    den = sum(w * (i - mx) ** 2 for i, w in enumerate(ws))
+    if den <= 0:
         return 0.0
-    return sum(w * (t - mt) * (y - my) for w, t, y in zip(ws, ts, ys)) / sxx
+    return sum(w * (i - mx) * (y - my) for i, (w, y) in enumerate(zip(ws, ys))) / den
 
-
-def _theil_sen(ts, ys):
+def _theil_sen(ys):
     n = len(ys)
-    if n < 2:
-        return 0.0
-    slopes = []
+    sl = []
     for i in range(n):
+        yi = ys[i]
         for j in range(i + 1, n):
-            if ts[j] > ts[i]:
-                slopes.append((ys[j] - ys[i]) / (ts[j] - ts[i]))
-    return _median(slopes)
+            sl.append((ys[j] - yi) / (j - i))
+    return _med(sl) if sl else 0.0
 
+def _r2(xs, ys):
+    n = len(xs)
+    if n < 3:
+        return 0.0
+    my = _mean(ys)
+    sst = sum((y - my) ** 2 for y in ys)
+    if sst <= 1e-12:
+        return 0.0
+    b = _ols(xs, ys)
+    a = my - b * _mean(xs)
+    sse = sum((y - (a + b * x)) ** 2 for x, y in zip(xs, ys))
+    return max(0.0, 1.0 - sse / sst)
 
-def _proj(level, g):
-    """Sum of level*exp(g*k) for k=1..30."""
-    g = _clip(g, -0.25, 0.9)
-    level = max(level, 0.0)
-    if abs(g) < 1e-9:
-        return 30.0 * level
-    return level * math.exp(g) * (math.exp(30.0 * g) - 1.0) / (math.exp(g) - 1.0)
+def _proj(level, slope, rho=1.0):
+    s = max(-0.15, min(0.35, slope))
+    cur = max(level, 0.0)
+    tot = 0.0
+    f = 1.0
+    for _ in range(30):
+        cur *= math.exp(s * f)
+        tot += cur
+        f *= rho
+    return tot
 
+def _proj_flat(level, slope):
+    # _proj with rho=1 in closed form (geometric series)
+    s = max(-0.15, min(0.35, slope))
+    if abs(s) < 1e-9:
+        return 30.0 * max(level, 0.0)
+    es = math.exp(s)
+    return max(level, 0.0) * es * (math.exp(30.0 * s) - 1.0) / (es - 1.0)
 
-def _g_required(level, needed):
-    """Growth rate g with _proj(level, g) == needed (bisection)."""
-    if level <= 0:
-        return 1.5
-    lo, hi = -0.25, 1.5
-    if _proj(level, hi) < needed:
-        return hi
-    if _proj(level, lo) > needed:
-        return lo
-    for _ in range(32):
+def _req_slope(level, need):
+    if level <= 0.01:
+        return 0.60
+    lo, hi = -0.20, 0.60
+    for _ in range(24):
         mid = 0.5 * (lo + hi)
-        if _proj(level, mid) < needed:
+        if _proj_flat(level, mid) < need:
             lo = mid
         else:
             hi = mid
     return 0.5 * (lo + hi)
 
+def _week_context(games):
+    est = [g for g in games if (g.get("visits") or 0) >= 25000]
+    pool = est if len(est) >= 10 else games
+    drifts = []
+    slopes = []
+    up = 0
+    for g in pool:
+        d = [float(x) for x in (g.get("daily_visits") or [])]
+        if len(d) >= 4:
+            h = len(d) // 2
+            a = _mean(d[:h]); b = _mean(d[h:])
+            dr = math.log((b + 1.0) / (a + 1.0))
+            drifts.append(dr)
+            if dr > 0:
+                up += 1
+            slopes.append(_ols(list(range(len(d))), [math.log1p(x) for x in d]))
+    drift = _med(drifts)
+    return {
+        "drift": drift,
+        "drift_day": drift / 7.0,
+        "drift_mean": _mean(drifts),
+        "est_slope": _med(slopes),
+        "est_up_frac": (up / len(drifts)) if drifts else 0.5,
+    }
 
-def _game_raw(g):
-    """Per-game raw quantities used for features and week context."""
-    daily = [float(x) for x in (g.get("daily_visits") or [])]
-    n = len(daily)
-    age = int(g.get("days_since_release") or 1)
-    age = max(age, 1)
+def _series(g):
+    d = [float(x) for x in (g.get("daily_visits") or [])]
+    n = len(d)
+    age = int(g.get("days_since_release") or n or 1)
     if n == 0:
-        daily = [0.0]
-        n = 1
-    # Post-release days only for games younger than the window.
-    if age < n:
-        s = daily[n - age:]
-    else:
-        s = list(daily)
-    m = len(s)
-    ts = list(range(m))
-    ys = [math.log1p(x) for x in s]
+        return [0.0], age
+    k = min(age, n) if age >= 1 else n
+    e = d[n - k:] if k >= 1 else d[:]
+    while len(e) > 1 and e[0] == 0.0:
+        e = e[1:]
+    return e, age
+
+SHRINK_C = 10.0
+RHO = 0.96
+
+def _game_feats(g, wk):
+    e, age = _series(g)
+    m = len(e)
     visits = float(g.get("visits") or 0)
-    favs = float(g.get("favorites") or 0)
-    sess = float(g.get("avg_session_min") or 0.0)
-
-    def last_mean(k):
-        return _mean(s[-k:]) if s else 0.0
-
-    def first_mean(k):
-        return _mean(s[:k]) if s else 0.0
-
-    last1 = s[-1]
-    m2, m3, m5, m7 = last_mean(2), last_mean(3), last_mean(5), last_mean(7)
-    mall = _mean(s)
-    sum_all = sum(s)
-    maxv = max(s)
-    imax = s.index(maxv)
-    sorted_s = sorted(s)
-    second = sorted_s[-2] if m >= 2 else maxv
-
-    sl_full, inter_full, r2_full, t_full, resid_full = _ols(ts, ys)
-    k7 = max(1, m - 7)
-    sl_7 = _ols(ts[k7:], ys[k7:])[0] if m > 1 else 0.0
-    k5 = max(1, m - 5)
-    sl_5 = _ols(ts[k5:], ys[k5:])[0] if m > 1 else 0.0
-    k10 = max(1, m - 10)
-    sl_10 = _ols(ts[k10:], ys[k10:])[0] if m > 1 else 0.0
-    if m > 7:
-        sl_prev = _ols(ts[:m - 7], ys[:m - 7])[0]
-    elif m > 2:
-        sl_prev = _ols(ts[:m // 2], ys[:m // 2])[0]
+    fav = float(g.get("favorites") or 0)
+    sess = float(g.get("avg_session_min") or 0)
+    need = max(100000.0 - visits, 1.0)
+    favr = fav / max(visits, 1.0)
+    xs = list(range(m))
+    ys = [math.log1p(x) for x in e]
+    def last(j):
+        return _mean(e[-j:]) if m >= 1 else 0.0
+    l1 = e[-1]; l3 = last(3); l7 = last(7); lall = _mean(e)
+    b3 = _med(e[-3:]) if m >= 1 else 0.0
+    b7 = _med(e[-7:]) if m >= 1 else 0.0
+    s_all = _ols(xs, ys)
+    s5 = _ols(xs[-5:], ys[-5:]) if m >= 3 else s_all
+    s7 = _ols(xs[-7:], ys[-7:]) if m >= 3 else s_all
+    s_w = _wols(ys)
+    s_ts = _theil_sen(ys[-10:]) if m >= 3 else s_all
+    if m >= 5:
+        mi = max(range(m), key=lambda i: e[i])
+        s_clean = _ols([x for i, x in enumerate(xs) if i != mi],
+                       [y for i, y in enumerate(ys) if i != mi])
     else:
-        sl_prev = 0.0
-    half = max(1, m // 2)
-    sl_early = _ols(ts[:half], ys[:half])[0] if m > 2 else 0.0
-    ws = [0.82 ** (m - 1 - t) for t in ts]
-    sl_w = _wols(ts, ys, ws)
-    sl_ts = _theil_sen(ts, ys)
-    sl_ts7 = _theil_sen(ts[k7:], ys[k7:]) if m > 1 else 0.0
-    if m >= 3:
-        ct = [t for i, t in enumerate(ts) if i != imax]
-        cy = [y for i, y in enumerate(ys) if i != imax]
-        sl_clean = _ols(ct, cy)[0]
+        mi = m - 1
+        s_clean = s_all
+    s_blend = 0.40 * s_clean + 0.30 * s7 + 0.30 * s_ts
+    mx_ = _mean(xs)
+    sxx = sum((x - mx_) ** 2 for x in xs)
+    prec = sxx * (l3 / (l3 + 50.0)) if m >= 2 else 0.0
+    w = prec / (prec + SHRINK_C) if prec > 0 else 0.0
+    s_shr = w * s_blend + (1 - w) * wk["drift_day"]
+    mxv = max(e) if e else 0.0
+    tot = sum(e)
+    spike_share = mxv / tot if tot > 0 else 0.0
+    if m >= 6:
+        h = m // 2
+        acc = _ols(xs[h:], ys[h:]) - _ols(xs[:h], ys[:h])
     else:
-        sl_clean = sl_full
-    fit_last = max(math.exp(_clip(inter_full + sl_full * (m - 1), -5.0, 20.0)) - 1.0, 0.0)
-
-    prev3 = _mean(s[-6:-3]) if m >= 6 else first_mean(max(1, m - 3))
-    prev7 = _mean(s[:m - 7]) if m > 7 else first_mean(max(1, m // 2))
-    r_3_3 = (m3 + 1.0) / (prev3 + 1.0)
-    r_7_7 = (m7 + 1.0) / (prev7 + 1.0)
-    r_1 = (last1 + 1.0) / (prev7 + 1.0)
-    r_3_first = (m3 + 1.0) / (first_mean(3) + 1.0)
-
-    diffs = [s[i + 1] - s[i] for i in range(m - 1)]
-    up_frac = (sum(1 for d in diffs if d > 0) / len(diffs)) if diffs else 0.0
-    streak_end = 0
-    for d in reversed(diffs):
-        if d > 0:
-            streak_end += 1
+        acc = 0.0
+    ups = sum(1 for i in range(1, m) if e[i] > e[i - 1]) / (m - 1) if m >= 2 else 0.0
+    streak = 0
+    for i in range(m - 1, 0, -1):
+        if e[i] > e[i - 1]:
+            streak += 1
         else:
             break
-    best_streak = 0
-    cur = 0
-    for d in diffs:
-        cur = cur + 1 if d > 0 else 0
-        best_streak = max(best_streak, cur)
-    var = _mean([(x - mall) ** 2 for x in s])
-    cv = math.sqrt(var) / (mall + 1.0)
-
-    fav_rate = favs / visits if visits > 0 else 0.0
-    needed = 100000.0 - visits
-    req_daily = needed / 30.0
-    g_req = _g_required(max(m3, 0.5), needed)
-    sp01 = 0.5 * _clip(fav_rate * 8.0, 0.0, 1.0) + 0.5 * _clip(sess / 20.0, 0.0, 1.0)
-
-    proj_full = _proj(m3, sl_full)
-    proj_last1 = _proj(last1, sl_full)
-    proj_last1_ts = _proj(last1, sl_ts)
-    proj_ts = _proj(m3, sl_ts)
-    proj_clean = _proj(m3, sl_clean)
-    proj_decay = _proj(m3, sl_full * 0.7)
-    proj_fit = _proj(fit_last, sl_full)
-    proj_7 = _proj(m3, sl_7)
-    proj_sp = _proj(m3, sl_full * (0.75 + 0.5 * sp01))
-    proj_flat = 30.0 * m3
-
-    def pr(p):
-        return math.log((p + 1.0) / (needed + 1.0)) if needed > 0 else 3.0
-
-    lifetime_daily = visits / age
-    raw = {
-        "id": str(g.get("id")),
-        "visits": visits,
-        "m": m, "age": age, "s": s, "daily": daily,
-        "last1": last1, "m2": m2, "m3": m3, "m5": m5, "m7": m7,
-        "mall": mall, "sum_all": sum_all, "maxv": maxv, "second": second,
-        "imax": imax, "sl_full": sl_full, "sl_7": sl_7, "sl_5": sl_5,
-        "sl_10": sl_10, "sl_prev": sl_prev, "sl_early": sl_early,
-        "sl_w": sl_w, "sl_ts": sl_ts, "sl_ts7": sl_ts7, "sl_clean": sl_clean,
-        "r2": r2_full, "tstat": t_full, "resid": resid_full,
-        "fit_last": fit_last, "r_3_3": r_3_3, "r_7_7": r_7_7, "r_1": r_1,
-        "r_3_first": r_3_first, "up_frac": up_frac,
-        "streak_end": streak_end, "best_streak": best_streak, "cv": cv,
-        "fav_rate": fav_rate, "sess": sess, "needed": needed,
-        "req_daily": req_daily, "g_req": g_req, "sp01": sp01,
-        "proj_ratio": pr(proj_full), "proj_last1_ratio": pr(proj_last1),
-        "proj_last1_ts_ratio": pr(proj_last1_ts), "proj_ts_ratio": pr(proj_ts),
-        "proj_clean_ratio": pr(proj_clean), "proj_decay_ratio": pr(proj_decay),
-        "proj_fit_ratio": pr(proj_fit), "proj_7_ratio": pr(proj_7),
-        "proj_sp_ratio": pr(proj_sp), "proj_flat_ratio": pr(proj_flat),
-        "lifetime_daily": lifetime_daily,
-    }
-    return raw
-
-
-def _context(raws):
-    """Week-kind context from established games and the eligible pool."""
-    est = [r for r in raws if r["visits"] >= 25000]
-    drifts = []
-    est_slopes = []
-    for r in est:
-        d = r["daily"]
-        if len(d) >= 14:
-            drifts.append(math.log((_mean(d[-7:]) + 1.0) / (_mean(d[:7]) + 1.0)))
-        est_slopes.append(r["sl_full"])
-    drift = _median(drifts)
-    elig = [r for r in raws if r["visits"] < 25000]
-    slopes = sorted(r["sl_full"] for r in elig)
-    if slopes:
-        q1 = slopes[len(slopes) // 4]
-        q3 = slopes[(3 * len(slopes)) // 4]
-        iqr = q3 - q1
+    var = _mean([(x - lall) ** 2 for x in e]) if m >= 2 else 0.0
+    cv = math.sqrt(var) / (lall + 1.0)
+    if m >= 3:
+        diffs = [ys[i] - ys[i - 1] for i in range(1, m)]
+        dm = _mean(diffs)
+        vol = math.sqrt(_mean([(x - dm) ** 2 for x in diffs]))
     else:
-        iqr = 0.0
-    ctx = {
-        "drift": drift,
-        "drift_d": drift / 7.0,
-        "est_slope_med": _median(est_slopes),
-        "est_n_frac": len(est) / max(len(raws), 1),
-        "elig_slope_med": _median([r["sl_full"] for r in elig]),
-        "elig_slope_iqr": iqr,
-        "frac_pos": (sum(1 for r in elig if r["sl_full"] > 0.03) / len(elig)) if elig else 0.0,
-        "frac_strong": (sum(1 for r in elig if r["sl_full"] > 0.08) / len(elig)) if elig else 0.0,
-        "med_fav": _median([r["fav_rate"] for r in elig]),
-        "med_sess": _median([r["sess"] for r in elig]),
-        "med_proj": _median([r["proj_ratio"] for r in elig]),
-        "max_proj": max((r["proj_ratio"] for r in elig), default=0.0),
-        "n_elig_frac": len(elig) / max(len(raws), 1),
-    }
-    return ctx
-
-
-def _pct(sorted_vals, x):
-    """Percentile of x within sorted_vals in [0,1] (bisect-left style)."""
-    if len(sorted_vals) <= 2:
-        # Degenerate pool (e.g. the brief's 2-game example): neutral
-        # percentile instead of 0 for the only eligible game.
-        return 0.5
-    lo, hi = 0, len(sorted_vals)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if sorted_vals[mid] < x:
-            lo = mid + 1
-        else:
-            hi = mid
-    return lo / max(len(sorted_vals) - 1, 1)
-
-
-def compute_features(games):
-    raws = [_game_raw(g) for g in games]
-    ctx = _context(raws)
-    elig = [r for r in raws if r["visits"] < 25000]
-    # Percentile reference distributions over the eligible pool.
-    pct_keys = ["sl_full", "sl_ts", "m3", "fav_rate", "sess", "proj_ratio",
-                "visits", "r_7_7", "last1", "r_3_3"]
-    pct_sorted = {k: sorted(r[k] for r in elig) for k in pct_keys}
-    med_sl = ctx["elig_slope_med"]
-    iqr_sl = ctx["elig_slope_iqr"] + 1e-6
-
-    ids = []
-    X = []
-    for r in elig:
-        ids.append(r["id"])
-        m = r["m"]
-        sum_all = r["sum_all"]
-        max_share = r["maxv"] / (sum_all + 1.0)
-        second_share = r["second"] / (sum_all + 1.0)
-        days_since_max = (m - 1) - r["imax"]
-        last_over_max = r["last1"] / (r["maxv"] + 1.0)
-        zero_frac = (sum(1 for x in r["s"] if x <= 0) / m) if m else 0.0
-        g_req = r["g_req"]
-        margin = r["sl_full"] - g_req
-        margin_ts = r["sl_ts"] - g_req
-        proj_drift = _proj(r["m3"], r["sl_full"] + ctx["drift_d"])
-        needed = r["needed"]
-        proj_drift_ratio = math.log((proj_drift + 1.0) / (needed + 1.0)) if needed > 0 else 3.0
-        fav = r["fav_rate"]
-        sess = r["sess"]
-        feats = [
-            # levels
-            math.log1p(r["last1"]), math.log1p(r["m2"]), math.log1p(r["m3"]),
-            math.log1p(r["m5"]), math.log1p(r["m7"]), math.log1p(r["mall"]),
-            math.log1p(sum_all), math.log1p(r["maxv"]), math.log1p(r["fit_last"]),
-            r["last1"] / (r["m7"] + 1.0), r["m3"] / (r["m7"] + 1.0),
-            math.log1p(r["visits"]), r["visits"] / 25000.0,
-            sum_all / (r["visits"] + 1.0),
-            # slopes
-            r["sl_full"], r["sl_7"], r["sl_5"], r["sl_10"], r["sl_prev"],
-            r["sl_early"], r["sl_w"], r["sl_ts"], r["sl_ts7"], r["sl_clean"],
-            r["sl_7"] - r["sl_prev"], r["sl_ts"] - r["sl_full"],
-            r["sl_clean"] - r["sl_full"], r["sl_w"] - r["sl_full"],
-            # growth ratios
-            math.log(r["r_3_3"]), math.log(r["r_7_7"]), math.log(r["r_1"]),
-            math.log(r["r_3_first"]),
-            # spike shape
-            max_share, second_share, float(days_since_max), last_over_max,
-            1.0 - last_over_max, r["maxv"] / (r["mall"] + 1.0), r["cv"],
-            r["up_frac"], float(r["streak_end"]), float(r["best_streak"]),
-            zero_frac, 1.0 if days_since_max == 0 else 0.0,
-            1.0 if days_since_max <= 2 else 0.0,
-            max_share * (1.0 if days_since_max <= 2 else 0.0),
-            # fit quality
-            r["r2"], r["tstat"], r["resid"],
-            # staying power
-            fav, math.log(fav + 1e-4), sess, math.log1p(sess), r["sp01"],
-            fav * sess, r["sl_full"] * fav * 20.0, r["sl_full"] * sess / 10.0,
-            r["sl_7"] * fav * 20.0, r["sl_7"] * sess / 10.0,
-            r["sl_ts"] * fav * 20.0, r["sl_full"] * r["sp01"],
-            fav - ctx["med_fav"], sess - ctx["med_sess"],
-            # age / launch
-            math.log(r["age"]), min(r["age"], 730) / 365.0,
-            1.0 if r["age"] < 14 else 0.0, m / 14.0,
-            math.log1p(r["lifetime_daily"]),
-            (r["m3"] + 1.0) / (r["lifetime_daily"] + 1.0),
-            math.log1p(r["s"][0]), (r["m3"] + 1.0) / (r["s"][0] + 1.0),
-            # projections vs needed
-            r["proj_ratio"], r["proj_ts_ratio"], r["proj_clean_ratio"],
-            r["proj_decay_ratio"], r["proj_fit_ratio"], r["proj_7_ratio"],
-            r["proj_sp_ratio"], r["proj_flat_ratio"], proj_drift_ratio,
-            g_req, margin, margin_ts,
-            r["sl_full"] / g_req if g_req > 0.01 else r["sl_full"] * 10.0,
-            math.log((r["m3"] + 1.0) / (r["req_daily"] + 1.0)),
-            math.log(needed / max(r["m3"], 1.0)) if needed > 0 else -3.0,
-            1.0 if r["proj_ratio"] >= 0 else 0.0,
-            # week context
-            ctx["drift"], ctx["drift_d"], ctx["est_slope_med"],
-            ctx["elig_slope_med"], ctx["elig_slope_iqr"], ctx["frac_pos"],
-            ctx["frac_strong"], ctx["med_fav"], ctx["med_sess"],
-            ctx["med_proj"], ctx["max_proj"], ctx["n_elig_frac"],
-            ctx["est_n_frac"],
-            # context interactions
-            r["sl_full"] - ctx["drift_d"], r["sl_full"] - med_sl,
-            (r["sl_full"] - med_sl) / iqr_sl,
-            r["sl_full"] * (1.0 + ctx["drift"]),
-            r["proj_ratio"] - ctx["med_proj"],
-            # snapshot percentile ranks
-            _pct(pct_sorted["sl_full"], r["sl_full"]),
-            _pct(pct_sorted["sl_ts"], r["sl_ts"]),
-            _pct(pct_sorted["m3"], r["m3"]),
-            _pct(pct_sorted["fav_rate"], fav),
-            _pct(pct_sorted["sess"], sess),
-            _pct(pct_sorted["proj_ratio"], r["proj_ratio"]),
-            _pct(pct_sorted["visits"], r["visits"]),
-            _pct(pct_sorted["r_7_7"], r["r_7_7"]),
-            _pct(pct_sorted["last1"], r["last1"]),
-            _pct(pct_sorted["r_3_3"], r["r_3_3"]),
-            _pct(pct_sorted["sl_full"], r["sl_full"]) * _pct(pct_sorted["fav_rate"], fav),
-            _pct(pct_sorted["proj_ratio"], r["proj_ratio"]) * r["sp01"],
-            # launch trajectory (appended; indices >= 117)
-            r["proj_last1_ratio"], r["proj_last1_ts_ratio"],
-            (math.log1p(r["last1"]) - math.log1p(r["s"][0])) / max(m - 1, 1),
-            math.log((sum_all / max(m, 1) + 1.0) / (r["req_daily"] + 1.0)),
-            (1.0 if r["age"] < 14 else 0.0) * r["sl_full"],
-            (1.0 if r["age"] < 14 else 0.0) * r["proj_ratio"],
-            1.0 if r["age"] <= 3 else 0.0,
-            1.0 if r["age"] <= 7 else 0.0,
-            ((r["s"][-1] - r["s"][-3]) / (r["s"][-3] + 1.0)) if m >= 3 else 0.0,
-            r["s"][0] / (sum_all + 1.0),
-            math.log(((_mean(r["s"][-2:]) if m >= 2 else r["last1"]) + 1.0) /
-                     ((_mean(r["s"][:2]) if m >= 2 else r["s"][0]) + 1.0)),
-            r["proj_last1_ratio"] - r["proj_ratio"],
-        ]
-        X.append(feats)
-    return ids, X
-
-
-MODELS = [(8.00947, 0.08, [[74, -4.2365, [8, 2.66275, [8, 1.97089, -3.20506, -2.43483], [8, 3.24824, -1.74992, -1.04934]], [0, 5.5835, [118, -3.12566, -0.12376, 0.59346], [47, 6.42308, 1.38301, 2.90101]]], [74, -4.2365, [0, 2.63906, [74, -6.25103, -2.95626, -2.22805], [8, 3.74393, -1.40943, -0.78151]], [0, 5.5835, [0, 4.79579, -0.1097, 0.55099], [47, 6.42308, 1.27255, 2.67085]]], [74, -4.2365, [8, 2.66275, [8, 1.97089, -2.72264, -2.06255], [8, 3.24824, -1.49173, -0.88118]], [8, 6.16759, [0, 5.05625, -0.01597, 0.75628], [35, 0.56626, 0.73344, 2.13369]]], [74, -3.82442, [113, 0.15301, [74, -6.25103, -2.5115, -1.77095], [8, 3.90737, -1.01497, -0.41869]], [8, 6.16759, [118, -2.95292, 0.05606, 0.6935], [35, 0.63326, 0.77618, 2.01734]]], [74, -4.01655, [8, 2.98269, [0, 2.07944, -2.25891, -1.58305], [126, 0.29324, -0.82657, 0.05896]], [8, 6.16759, [0, 5.05625, 0.02712, 0.65781], [35, 0.54143, 0.56451, 1.79544]]], [74, -3.65308, [113, 0.15301, [120, -5.70917, -2.01784, -1.37079], [74, -4.39438, -0.85857, -0.28936]], [8, 6.33655, [35, 0.45548, -0.13594, 0.61283], [35, 0.81213, 0.91699, 1.91433]]], [74, -3.65308, [8, 2.98269, [107, 0.09183, -1.85893, -1.25694], [74, -4.39438, -0.79095, -0.26799]], [118, 0.40388, [37, 2.4384, 0.6241, -0.218], [35, 0.72727, 0.14311, 1.77027]]], [0, 4.44265, [113, 0.15301, [74, -6.25103, -1.8308, -1.26095], [74, -4.39438, -0.76104, -0.26828]], [72, -2.27191, [79, -3.37876, -0.10119, 0.36956], [38, 1.03592, 1.24727, -0.02536]]], [0, 4.30407, [73, -5.37079, [72, -6.28254, -1.68845, -1.18298], [73, -4.52064, -0.73794, -0.29686]], [72, -2.27191, [79, -3.37876, -0.11928, 0.32658], [38, 1.03592, 1.13186, -0.02703]]], [1, 4.46662, [74, -5.0338, [120, -5.70917, -1.46532, -0.93809], [60, 0.06378, -0.42007, 0.43295]], [47, 6.42308, [8, 6.33655, 0.2, 0.90929], [77, 1.07028, 0.97868, 2.25278]]], [76, -3.48215, [74, -5.0338, [107, 0.09183, -1.34857, -0.86354], [1, 5.33513, -0.34534, 0.3016]], [8, 5.62632, [63, 4.72739, 0.29805, -0.37089], [35, 0.49251, 0.16081, 1.05245]]], [79, -3.56568, [1, 3.02042, [118, -6.30667, -1.34021, -0.90474], [1, 3.89817, -0.56131, -0.18568]], [118, 0.40388, [37, 2.4384, 0.46026, -0.23976], [32, 0.28812, 1.5492, 0.68532]]], [0, 4.69135, [8, 3.24824, [78, -6.23615, -1.23732, -0.78264], [59, 0.15764, -0.28965, 0.65497]], [47, 6.42308, [8, 6.48419, 0.22123, 0.80176], [77, 1.07028, 0.77137, 1.87764]]], [0, 5.05625, [8, 3.51469, [120, -5.70917, -1.06334, -0.6281], [36, 0.54452, -0.03525, -0.4019]], [59, 0.07253, [67, 4.56044, -0.42587, 0.41955], [25, -0.03393, 0.02012, 1.1937]]], [71, -3.21993, [8, 3.51469, [73, -5.898, -0.98396, -0.57404], [45, 0.36659, -0.21884, 0.26052]], [38, 1.03592, [74, -1.64195, 0.29211, 0.90937], [67, 4.27978, -0.71043, -0.00492]]], [2, 4.1795, [73, -5.6282, [4, 1.68168, -1.11365, -0.75735], [21, 0.06098, -0.40868, 0.04771]], [8, 6.16759, [35, 0.56626, -0.15463, 0.28168], [35, 0.81213, 0.38266, 1.0047]]], [76, -3.48215, [73, -4.67178, [107, 0.09183, -0.83805, -0.49081], [107, 0.65702, -0.16871, 0.22355]], [59, 0.15764, [67, 4.91801, -0.03646, 0.42204], [9, 1.12, 0.09623, 1.11393]]], [8, 4.48864, [73, -5.6282, [4, 1.68168, -0.95962, -0.64058], [75, -4.55761, -0.39081, -0.1481]], [35, 0.56626, [69, 4.47734, -0.4294, 0.06005], [73, -1.48993, 0.20968, 0.73287]]], [79, -3.18617, [8, 3.74393, [120, -5.70917, -0.71556, -0.40186], [68, 0.83493, -0.25801, -0.01241]], [25, -0.03393, [67, 4.27978, -0.68258, -0.02478], [116, 0.42017, 0.23298, 0.74335]]], [0, 5.05625, [79, -4.92919, [118, -6.30667, -0.72688, -0.41547], [63, 4.72739, -0.01942, -0.27632]], [47, 6.42308, [38, 0.40362, 0.34325, -0.07265], [77, 2.15134, 0.59531, 1.64098]]], [0, 5.05625, [118, -4.94054, [118, -6.30667, -0.66912, -0.38459], [63, 4.72739, -0.01438, -0.25657]], [59, 0.07253, [67, 4.56044, -0.39745, 0.23941], [19, 0.15398, 0.47706, 1.14815]]], [79, -2.81026, [1, 3.7495, [107, 0.05882, -0.61765, -0.33988], [45, 0.36659, -0.11351, 0.27823]], [25, -0.03393, [69, 4.47734, -0.39483, 0.07693], [116, 0.42017, 0.21919, 0.65469]]], [8, 5.62632, [118, -4.94054, [67, 2.38993, -0.49901, -0.27219], [116, 0.3202, -0.13379, 0.14519]], [35, 0.45548, [100, 0.16809, 0.09608, -0.31573], [72, 0.94268, 0.38488, 0.8756]]], [8, 5.62632, [1, 3.89817, [73, -5.6282, -0.45631, -0.23058], [53, 0.50426, -0.15889, 0.1057]], [36, 0.54452, [79, -1.64336, 0.18523, 0.57339], [69, 5.23644, -0.19511, 0.15369]]], [8, 5.62632, [2, 4.1795, [6, 4.81218, -0.4602, -0.21183], [109, 0.62362, -0.10016, 0.19203]], [125, -0.4485, [69, 5.23644, -0.25691, 0.18036], [79, -1.64336, 0.14512, 0.52584]]], [79, -2.81026, [73, -4.67178, [4, 1.68168, -0.55838, -0.26517], [45, 0.36659, -0.08997, 0.29545]], [25, -0.03393, [67, 4.27978, -0.54221, -0.03604], [116, 0.42017, 0.15697, 0.51555]]], [116, 0.3202, [2, 4.1795, [79, -5.63405, -0.36475, -0.18061], [8, 6.6978, -0.03951, 0.32458]], [87, 0.02608, [38, 0.66434, 0.19487, -0.19773], [106, 0.87674, 0.42882, 1.11651]]], [8, 5.62632, [79, -4.92919, [8, 1.62541, -0.48585, -0.23546], [63, 4.72739, 0.02169, -0.19191]], [47, 13.54104, [125, -0.4485, -0.13832, 0.26264], [49, 0.04435, 0.34186, 1.19947]]], [116, 0.3202, [78, -3.89854, [6, 4.81218, -0.34451, -0.16555], [35, 0.37275, -0.20515, 0.04224]], [87, 0.02608, [38, 0.66434, 0.16797, -0.18038], [106, 0.87674, 0.38433, 0.98932]]], [8, 5.62632, [4, 3.9306, [4, 1.68168, -0.42081, -0.18196], [89, -0.00022, -0.10738, 0.12188]], [35, 0.49251, [102, 2.14014, 0.05058, -0.33356], [37, 1.55556, 0.19771, 0.51684]]], [116, 0.3202, [69, 3.82864, [107, 0.027, -0.38878, -0.17686], [68, 0.83493, -0.16881, 0.04891]], [87, 0.02608, [38, 0.66434, 0.1474, -0.16619], [36, 0.36674, 0.62257, 0.04768]]], [8, 6.48419, [2, 4.1795, [79, -5.38568, -0.23956, -0.10301], [87, -0.0274, -0.06701, 0.13138]], [41, 4.0, [61, -0.01147, 0.06462, 0.38877], 1.07939]], [8, 6.6978, [116, 0.3202, [116, 0.05903, -0.21858, -0.06212], [96, -2.89262, 0.03732, 0.42071]], [47, 4.21797, [115, 0.14948, 0.1044, 0.38675], [77, 2.15134, 0.54076, 1.01667]]], [107, 0.59312, [63, 4.72739, [10, 0.87997, -0.19584, 0.03581], [112, 0.65577, -0.1374, -0.41687]], [8, 6.6978, [25, -0.00674, -0.11394, 0.13755], [47, 4.21797, 0.23932, 0.71565]]], [116, 0.3202, [69, 3.82864, [24, 0.07932, -0.13548, -0.37756], [68, 0.83493, -0.14239, 0.04253]], [87, 0.00424, [102, 2.14014, 0.0746, -0.26543], [35, 0.63326, 0.02214, 0.45548]]], [8, 5.76035, [63, 4.72739, [68, 0.83493, -0.16476, 0.05782], [112, 0.65577, -0.11533, -0.37264]], [17, 0.27449, [115, 0.18764, 0.05648, 0.31161], [5, 5.99416, -0.45622, -0.08771]]], [8, 6.6978, [116, 0.3202, [100, 0.00643, -0.02887, -0.17711], [96, -2.89262, 0.01863, 0.35152]], [28, 0.19783, [102, 1.08525, 0.26615, -0.10419], [90, 0.00429, 0.28655, 0.85341]]], [8, 6.48419, [63, 4.72739, [10, 0.87997, -0.1283, 0.0632], [30, -0.20565, -0.00087, -0.17419]], [41, 4.0, [111, 0.31155, 0.60543, 0.14087], 0.79217]], [116, 0.42017, [105, 0.93987, [2, 4.1795, -0.10818, 0.03073], [69, 3.97029, -0.11586, -0.74181]], [90, 0.00429, [38, 0.66434, 0.11321, -0.15581], [111, 0.27966, 0.82175, 0.23709]]], [8, 6.6978, [87, -0.14545, [23, 0.04459, -0.09784, -0.43594], [116, 0.09895, -0.11467, 0.05959]], [10, 1.05871, [91, 0.07466, -0.065, 0.22665], [96, -3.14177, 0.23804, 0.7126]]], [107, 0.59312, [100, 0.00643, [82, -0.28577, -0.18531, 0.02616], [59, 0.15764, -0.16083, 0.20527]], [115, 0.16775, [11, 9.47111, -0.0687, 0.13832], [25, -0.00674, -0.04687, 0.28322]]], [8, 6.6978, [126, 0.53715, [19, 0.03045, -0.06886, 0.06205], [109, 0.46572, -0.02163, 0.79919]], [28, 0.13311, [102, 1.08525, 0.19557, -0.14951], [96, -3.14177, 0.16692, 0.67555]]], [8, 5.50536, [25, -0.03393, [69, 4.11087, -0.48289, -0.18319], [116, 0.42017, -0.05286, 0.17767]], [17, 0.27449, [115, 0.18764, 0.01082, 0.21022], [5, 5.99416, -0.40094, -0.09746]]], [80, 0.08584, [17, 0.27449, [115, 0.14948, 0.05132, 0.30353], [62, 0.6, -0.28993, -0.00224]], [90, -0.00782, [58, 0.09985, -0.08585, -0.34781], [63, 4.72739, 0.06375, -0.07958]]], [116, 0.42017, [102, 2.14014, [27, -0.00408, 0.06145, -0.06112], -0.65023], [32, 0.65325, [118, 0.98123, 0.01787, 0.37715], 0.67857]], [63, 4.72739, [68, 0.83493, [6, 9.12197, -0.12615, 0.10792], [87, -0.14545, -0.07623, 0.13023]], [30, -0.20565, [1, 4.46662, -0.00882, 0.2303], [101, 0.00226, -0.0728, -0.20268]]], [8, 6.6978, [126, 0.53715, [87, -0.14545, -0.11085, 0.00234], [109, 0.46572, -0.01799, 0.7128]], [38, 0.1558, [37, 1.075, 0.25486, -0.20235], [29, 1.96999, 0.31669, -0.11889]]], [107, 0.59312, [100, 0.00381, [82, -0.28577, -0.14998, 0.04817], [59, 0.15764, -0.12654, 0.15998]], [26, -0.02153, [120, -1.12702, -0.151, 0.32133], [115, 0.16775, -0.00626, 0.20106]]], [87, 0.00424, [6, 9.12197, [102, 2.14014, -0.03812, -0.32613], [35, 0.37275, -0.02104, 0.29974]], [56, 0.27288, [46, 0.23438, 0.20319, -0.06405], [48, 0.16925, 0.58188, 0.12122]]], [63, 4.72739, [68, 0.88371, [6, 9.12197, -0.10234, 0.09266], [87, -0.14545, -0.07169, 0.11852]], [30, -0.20565, [15, -0.03884, 0.11976, -0.04401], [96, -3.25613, -0.17674, -0.06698]]], [116, 0.05903, [13, 0.32742, [15, -0.03884, 0.08941, -0.11309], [95, 13.1, -0.14139, -0.33685]], [126, 0.53715, [25, -0.03393, -0.12464, 0.02844], [61, -0.01147, -0.17106, 0.53075]]], [78, -1.59263, [25, -0.03393, [120, -2.80104, -0.39717, -0.09173], [27, -0.00526, 0.07544, -0.0379]], [33, 0.09693, [112, 0.71973, 0.58168, 0.17139], [111, 0.31155, 0.45259, 0.02948]]], [116, 0.3202, [100, 0.01721, [116, 0.05903, -0.09648, 0.03613], [19, 0.03713, -0.25676, -0.00346]], [37, 1.0, 0.63424, [47, 6.42308, 0.0052, 0.21449]]], [87, 0.00424, [102, 2.14014, [3, 5.97177, -0.04552, 0.06725], [116, 0.42017, -0.5638, -0.10246]], [45, 0.65325, [56, 0.27288, 0.01047, 0.32805], 0.53109]], [116, 0.09895, [106, 0.65027, [4, 1.68168, -0.18797, -0.03807], -0.29099], [87, -0.14545, [106, 0.90806, -0.03199, -0.30353], [46, 0.14558, 0.18279, 0.00961]]], [80, 0.08584, [33, 0.09693, [112, 0.71973, 0.5291, 0.15138], [47, 6.42308, 0.00506, 0.29]], [25, -0.03393, [120, -2.80104, -0.35836, -0.07985], [27, -0.00526, 0.06917, -0.03346]]], [63, 4.8828, [68, 0.88371, [8, 6.93688, -0.08106, 0.20506], [100, 0.00643, 0.14665, 0.00571]], [15, 0.02719, [112, 0.65577, -0.01171, -0.19324], [48, 0.1436, 0.0171, -0.19496]]], [116, 0.3202, [20, 0.06451, [59, -0.16513, 0.2316, -0.01912], [19, 0.0, -0.44084, -0.05908]], [96, -2.89262, [41, 4.0, -0.00385, 0.32293], [6, 7.0859, 0.99051, 0.09867]]], [67, 3.818, [24, 0.0, [10, 0.70745, -0.21996, 0.02049], [15, -0.01339, 0.04619, -0.13343]], [46, 0.34045, [93, 0.32258, 0.04582, 0.45156], [19, 0.22506, -0.03742, 0.37162]]], [109, 0.18385, [111, 0.27966, [72, -3.22736, -0.12721, -0.40383], [27, -0.00031, 0.06923, -0.08708]], [45, 0.65325, [47, 6.42308, -0.00647, 0.14513], [106, 0.55083, 0.54005, -0.04013]]], [8, 6.93688, [102, 2.14014, [21, 0.15336, -0.01208, 0.20907], [51, 13.0, -0.51293, -0.06639]], [38, 0.13972, -0.11496, [51, 7.2, 0.05103, 0.28784]]], [87, -0.14545, [39, 0.61538, [11, 9.77477, -0.06081, 0.12813], -0.34296], [47, -1.14905, [63, 3.09104, -0.12318, 0.01811], [69, 3.97029, -0.03731, 0.11709]]], [10, 0.80957, [11, 9.63557, [13, 0.32742, -0.0385, -0.14999], [13, 0.53117, 0.23396, 0.02637]], [59, -0.16513, [112, 0.24713, 0.05202, 0.51785], [27, -0.00274, 0.08147, -0.02201]]], [87, 0.00424, [25, 0.01171, [25, -0.0044, -0.08352, 0.00769], [26, 0.00374, -0.11865, -0.36]], [46, 0.23438, [67, 3.62554, -0.01446, 0.30214], [21, 0.15336, -0.07019, 0.22314]]], [109, 0.18385, [11, 8.85588, [25, -0.00135, -0.00779, -0.18044], [68, 1.75729, 0.13655, -0.11126]], [32, 0.65325, [25, -0.0136, -0.10071, 0.02183], [87, 0.00424, 0.06227, 0.59852]]], [63, 4.8828, [46, 0.34045, [87, -0.00206, 0.00658, 0.19026], [38, 0.24795, -0.09414, 0.0211]], [118, -3.97039, [79, -4.92919, -0.05537, 0.05452], [120, -3.03719, -0.23768, -0.01866]]], [6, 9.42142, [49, 0.07633, [59, -0.16513, 0.24139, -0.02665], [96, -3.25613, -0.02423, 0.15343]], [30, 0.24907, [38, 0.29733, 0.18366, -0.01421], 0.33615]], [69, 2.56495, [15, -0.03884, 0.10851, [82, -0.29791, -0.24637, -0.05769]], [35, 0.37275, [69, 3.82864, -0.24342, -0.04152], [128, 0.00548, 0.07173, -0.01415]]], [87, -0.14545, [39, 0.61538, [11, 9.77477, -0.05127, 0.11556], -0.3103], [27, -0.00653, [28, 0.43565, 0.06391, 0.5748], [109, 0.40323, -0.06504, 0.03244]]], [15, -0.09305, [11, 8.85588, [45, 0.36659, -0.1923, 0.14566], [53, 0.56014, 0.08716, -0.05143]], [6, 6.23367, [83, 0.21709, -0.01482, -0.24984], [27, -0.00274, 0.11364, 0.003]]], [56, 0.27288, [102, 2.14014, [125, 0.20247, 0.01557, -0.06253], -0.3372], [112, 0.75113, 0.47532, [105, 0.97106, 0.15084, -0.18382]]], [0, 6.57088, [105, 0.90806, [13, 0.99919, 0.01166, -0.09675], [38, 0.2593, -0.48238, -0.06776]], [38, 0.1558, [6, 7.58051, 0.26503, -0.24987], [46, 0.96071, 0.09186, 0.49214]]], [63, 4.72739, [46, 0.34045, [87, 0.00424, 0.01721, 0.20318], [38, 0.24795, -0.08518, 0.01873]], [30, -0.20565, [114, 0.18574, 0.17611, 0.00278], [118, -3.97039, -0.03176, -0.14793]]], [109, 0.18385, [111, 0.27966, [72, -3.22736, -0.0905, -0.34711], [30, 0.15461, 0.04666, -0.09634]], [45, 0.65325, [25, -0.0136, -0.09048, 0.01912], [53, 0.62701, -0.00101, 0.50769]]], [120, -4.78366, [54, 0.61891, [73, -6.65023, -0.1938, 0.02763], [108, 0.84531, -0.17155, 0.01826]], [68, 0.88371, [37, 1.37751, -0.14543, -0.02178], [100, 0.00643, 0.10783, -0.00672]]], [6, 9.12197, [15, -0.09305, [45, 0.36659, -0.12421, 0.13039], [59, -0.16513, 0.27702, -0.00034]], [35, 0.37275, [33, 0.18367, 0.05369, -0.08619], [48, 0.16508, 0.08207, 0.29899]]], [37, 1.22915, [23, 0.16804, [18, 0.08551, -0.01356, -0.38995], -0.32737], [63, 1.38629, [112, 0.68845, 0.51163, -0.25363], [122, -2.3925, -0.15061, 0.01756]]], [27, 0.00888, [48, 0.16133, [51, 13.0, -0.07294, 0.03211], [63, 4.72739, 0.12102, -0.03057]], [67, 4.80891, [35, 0.99383, -0.08457, -0.27479], [95, 13.0, 0.10145, -0.0956]]], [56, 0.27288, [25, 0.01171, [125, 0.20247, 0.01688, -0.05861], [128, -0.11644, 0.00441, -0.28207]], [112, 0.75113, 0.45266, [105, 0.97106, 0.1371, -0.16003]]], [90, -0.00782, [80, 0.06912, [87, -0.17212, -0.11396, 0.18455], [9, 1.19512, -0.03554, -0.22326]], [27, -0.00526, [28, 0.43565, 0.05346, 0.56332], [46, 0.00319, 0.17307, -0.02098]]], [54, 0.14676, [11, 8.85588, [32, 0.45764, -0.08924, -0.27057], [106, 0.52297, 0.14784, -0.02348]], [126, 0.53715, [37, 1.22915, -0.07215, 0.02305], [115, 0.14948, -0.045, 0.39935]]], [35, 0.26198, [11, 8.85588, [29, 0.95205, -0.05543, -0.29104], [105, 0.81426, 0.06958, -0.09674]], [56, 0.20759, [39, 0.76923, 0.0039, -0.2181], [112, 0.75113, 0.41891, 0.04218]]], [87, -0.14545, [23, 0.04459, [73, -2.01022, -0.04418, 0.12406], [46, 0.56451, -0.1002, -0.35762]], [47, -1.14905, [63, 3.09104, -0.1012, 0.01297], [56, -0.08856, 0.4745, 0.02719]]], [69, 3.97029, [48, 0.21954, [29, 1.24447, -0.02198, 0.27876], [62, -5.8, -0.028, -0.25435]], [48, 0.15165, [128, 0.21369, -0.04297, 0.31258], [89, -0.00022, 0.01396, 0.1574]]], [27, 0.00888, [48, 0.16133, [51, 13.0, -0.06276, 0.02684], [107, 0.5304, 0.00388, 0.14037]], [108, 0.97106, [39, 0.69231, -0.06903, 0.17481], 0.22206]], [25, -0.03393, [4, 5.69739, [56, 0.0993, -0.07077, -0.33638], [17, 0.27449, 0.0305, -0.13643]], [31, 1.84301, [128, -0.15545, 0.06526, -0.01112], [25, -0.00083, 0.43634, 0.05541]]], [22, -0.0982, [9, 0.87071, [45, 0.28863, -0.06239, 0.28399], -0.25046], [6, 6.52466, [60, -0.03512, 0.33494, -0.04252], [105, 0.18574, -0.07684, 0.05562]]], [38, 1.42285, [31, 1.84301, [6, 9.12197, -0.00542, 0.11336], [32, 0.19358, 0.32826, 0.07184]], [111, 0.87674, [33, 0.23052, -0.08886, -0.28048], [114, 0.97106, -0.08312, 0.24263]]], [25, 0.01171, [100, 0.00643, [47, -1.14905, -0.02099, 0.09203], [19, 0.03045, -0.07136, 0.03439]], [91, 0.0812, [82, -0.20091, -0.10487, -0.40228], 0.08446]], [13, 0.06157, [104, -0.66269, [25, -0.00293, -0.13625, 0.01636], -0.2869], [109, 0.18385, [34, 1.0, -0.15768, 0.00075], [47, -1.14905, -0.02886, 0.04463]]], [69, 2.56495, [11, 5.32237, -0.20254, [96, -2.68752, -0.05829, 0.12298]], [25, -0.0136, [11, 9.63557, -0.10704, 0.07319], [28, 0.43565, 0.01037, 0.1807]]], [6, 9.42142, [38, 1.42285, [13, 0.99919, 0.01356, -0.05843], [13, 0.36984, 0.05861, -0.17229]], [30, 0.24907, [51, 10.4, 0.16007, -0.03508], 0.25022]], [49, 0.07633, [11, 6.19975, [79, -2.99191, -0.01668, -0.30213], [108, 0.65702, 0.01628, -0.06529]], [108, 0.81426, 0.335, [118, 0.98123, 0.00416, 0.238]]], [90, -0.01681, [32, 0.40143, [23, 0.03394, -0.07297, -0.27202], 0.14946], [27, -0.00653, [41, 3.0, 0.01914, 0.31745], [51, 27.1, -0.01436, 0.09599]]], [63, 4.8828, [46, 0.34045, [93, 0.32258, 0.02196, 0.23089], [38, 0.24795, -0.07101, 0.01227]], [104, -0.83971, [112, 0.65577, 0.01321, -0.1972], [5, 5.01479, -0.19214, 0.01358]]], [27, 0.00888, [48, 0.16133, [53, 0.45732, -0.06447, 0.01624], [93, 0.32258, 0.02343, 0.1854]], [108, 0.97106, [28, -0.14487, 0.07585, -0.06916], 0.20956]], [69, 3.97029, [48, 0.21954, [110, 0.78239, -0.0205, 0.16937], [62, -5.8, -0.01965, -0.21767]], [48, 0.15165, [128, 0.21369, -0.03446, 0.2771], [108, 0.97106, 0.0416, 0.38983]]], [25, 0.01171, [100, 0.00643, [47, -1.14905, -0.01549, 0.08146], [6, 7.68685, -0.06345, 0.03252]], [29, 0.02727, [19, -0.00981, -0.09943, -0.34058], 0.11766]], [48, 0.24141, [103, 0.19662, [125, 0.20247, 0.01829, -0.05404], [127, 0.16573, -0.23831, 0.24384]], [62, 11.8, [30, -0.24423, 0.06176, -0.09941], 0.14615]], [69, 2.56495, [15, -0.03884, 0.11092, [82, -0.29791, -0.18397, -0.03856]], [22, -0.0982, [94, 0.04433, 0.08812, -0.08283], [27, 0.00646, 0.03741, -0.02534]]], [54, 0.14676, [11, 8.85588, [25, -0.00135, -0.00762, -0.12973], [106, 0.52297, 0.13401, -0.02673]], [126, 0.53715, [37, 1.22915, -0.05703, 0.01761], [115, 0.14948, -0.06462, 0.36344]]], [36, 0.73802, [125, -0.09913, [39, 0.53846, 0.01793, 0.26011], [116, 0.49477, -0.02886, 0.07331]], [39, 0.38462, [51, 21.5, -0.00793, -0.14866], [49, 0.04692, -0.30165, -0.05022]]], [25, 0.01171, [26, 0.02603, [13, 0.99919, 0.00961, -0.06481], [94, 0.04509, 0.36029, -0.00413]], [87, -0.0274, [82, -0.20091, -0.06383, -0.37047], 0.07179]], [13, 0.06157, [116, 0.20024, [25, -0.00293, -0.12656, 0.03221], -0.24056], [32, 0.158, [11, 6.43294, -0.08382, 0.03637], [54, 0.4114, -0.09393, 0.01841]]], [90, -0.01681, [32, 0.40143, [23, 0.03394, -0.06409, -0.24821], 0.13899], [128, 0.00548, [41, 3.0, 0.01436, 0.19241], [48, 0.09836, -0.14636, -0.00515]]], [6, 9.42142, [38, 1.42285, [13, 0.99919, 0.01152, -0.04942], [13, 0.36984, 0.05983, -0.15443]], [30, 0.24907, [51, 10.4, 0.1471, -0.03734], 0.22051]], [84, -1.59138, [110, 0.87674, [103, 0.19662, -0.00608, 0.23419], [53, 0.60582, -0.23873, 0.03755]], [107, 0.84531, 0.27343, [111, 0.31155, 0.27476, 0.00976]]], [63, 4.8828, [13, 0.32742, [33, 0.08461, 0.34825, 0.04495], [61, -0.00742, -0.04535, 0.02118]], [104, -0.83971, [112, 0.65577, 0.01494, -0.17163], [5, 5.01479, -0.17752, 0.01125]]], [68, 0.74449, [30, -0.39949, [13, 0.4647, 0.05344, -0.05288], [24, 0.00623, -0.23933, -0.0821]], [59, -0.16513, [74, -3.82442, 0.40433, 0.03807], [90, -0.00782, -0.037, 0.02374]]], [84, -1.59138, [110, 0.87674, [103, 0.19662, -0.00565, 0.2163], [38, 0.2593, -0.36121, -0.04384]], [38, 0.1558, [13, 0.99944, 0.22115, -0.1752], [46, 0.96071, 0.0501, 0.36214]]], [112, 0.71973, [75, -1.62949, [118, -1.83354, 0.00236, -0.1687], [37, 1.55556, 0.081, 0.43963]], [33, 0.18367, [77, 2.15134, -0.01052, 0.19814], [104, 2.51971, -0.32853, -0.07718]]], [69, 2.56495, [15, -0.03884, 0.10334, [82, -0.29791, -0.16138, -0.03507]], [68, 0.83493, [54, 0.68035, 0.00835, -0.08655], [59, -0.16513, 0.28426, 0.01244]]], [40, 3.0, [56, 0.20759, [105, 0.84531, 0.00643, -0.10689], [112, 0.75113, 0.3422, 0.01084]], [73, 0.68253, -0.24494, 0.08212]], [6, 9.42142, [38, 1.42285, [108, 0.97106, -0.00203, 0.11504], [13, 0.36984, 0.05397, -0.13728]], [30, 0.24907, [51, 10.4, 0.13426, -0.03428], 0.20235]], [25, 0.01171, [26, 0.02603, [26, 0.00718, 0.00786, -0.06059], [94, 0.04509, 0.33439, 0.00187]], [29, 0.02727, [19, -0.00981, -0.07689, -0.29923], 0.11115]], [128, 0.0526, [9, 1.12, [47, 2.2008, 0.01683, -0.07059], [8, 4.5928, -0.1624, 0.21688]], [33, 0.25953, [72, 0.94268, -0.02566, 0.18997], [53, 0.5312, -0.38816, 0.0492]]], [40, 3.0, [68, 0.74449, [30, -0.39949, -0.00779, -0.15292], [59, -0.16513, 0.19022, 0.00643]], [73, 0.68253, -0.22454, 0.0635]], [32, 0.158, [74, -2.50682, [9, 1.15385, 0.01179, -0.14335], [121, 0.01653, 0.05041, 0.31119]], [54, 0.4114, [116, 0.20024, -0.01143, -0.17832], [46, 0.00885, 0.27079, -0.0147]]], [13, 0.99919, [13, 0.9987, [100, -0.00146, 0.03487, -0.0219], [62, 1.1, -0.13477, 0.55438]], [110, 0.78239, [37, 1.22915, -0.2416, -0.03022], [102, 0.78008, 0.23451, -0.03759]]], [90, -0.01681, [2, 6.77947, [29, 0.05733, -0.03559, -0.2361], 0.14797], [27, -0.00653, [41, 3.0, 0.01571, 0.25961], [126, 0.05872, -0.04133, 0.0065]]], [13, 0.06157, [104, -0.66269, [68, 0.97481, 0.07435, -0.06322], -0.22674], [33, 0.10879, [27, -0.00274, 0.08824, -0.00738], [96, -2.89262, -0.03293, 0.05448]]], [108, 0.02894, [24, 0.02854, [99, 0.34125, -0.02211, -0.23383], 0.07932], [63, 4.8828, [46, 0.41851, 0.04954, -0.01666], [2, 3.7612, 0.00452, -0.09244]]], [120, -4.78366, [54, 0.61891, [82, -0.29791, -0.12832, 0.04124], [49, 0.07202, -0.16585, -0.00097]], [46, 0.14558, [93, 0.32258, 0.01971, 0.27165], [61, 0.07156, 0.00099, -0.25361]]], [110, 0.78239, [29, 0.95205, [13, 0.99919, 0.00934, -0.08126], [94, 0.04575, -0.05705, -0.31291]], [49, 0.04435, [106, 0.93987, 0.01501, -0.18808], [115, 0.51103, 0.28425, 0.02625]]], [7, 4.29046, [0, 4.02978, [48, 0.12121, 0.08271, -0.02548], [68, 1.62878, -0.28438, -0.03001]], [7, 4.90527, [63, 4.72739, 0.1451, -0.12859], [38, 0.1558, -0.10047, 0.01461]]], [68, 0.74449, [30, -0.39949, [111, 0.46919, -0.0749, 0.02257], [9, 1.03843, -0.18393, -0.0101]], [59, -0.16513, [51, 15.45, 0.34356, 0.01186], [60, -0.05743, -0.23727, 0.006]]], [25, 0.01171, [26, 0.02603, [26, 0.00718, 0.00694, -0.05494], [94, 0.04509, 0.30838, 0.00446]], [29, 0.02727, [57, -0.02593, -0.27015, -0.06374], 0.10062]], [54, 0.14676, [111, 0.34298, [72, -4.33821, -0.03329, -0.2359], [95, 12.8, -0.07839, 0.04872]], [90, -0.00782, [105, 0.02894, 0.23027, -0.03252], [46, 0.23438, 0.0789, -0.01207]]], [107, 0.59312, [117, -3.58033, [79, -3.37876, 0.00235, 0.40639], [37, 1.35656, -0.18786, -0.01012]], [48, 0.1436, [95, 12.2, -0.26521, -0.0067], [26, -0.03644, -0.06559, 0.07486]]], [67, 3.818, [48, 0.21954, [114, 0.18574, 0.17111, -0.01931], [40, 0.0, -0.06489, -0.28314]], [46, 0.41851, [93, 0.32258, 0.01283, 0.26644], [61, 0.07156, -0.0111, -0.32019]]], [108, 0.97106, [49, 0.10372, [61, 0.039, -0.00426, 0.09029], [37, 1.24611, -0.29388, -0.08486]], [128, 0.02243, [48, 0.15441, -0.20526, 0.11696], 0.25473]], [6, 4.10468, [13, 0.21552, [51, 9.1, -0.131, 0.05335], -0.22479], [111, 0.02894, [109, 0.59016, -0.06258, 0.36545], [11, 6.43294, -0.06546, 0.00615]]], [58, -0.09915, [45, 0.36659, [38, 0.1558, -0.39997, -0.02729], 0.1743], [59, -0.16513, 0.20834, [125, -0.12071, 0.03853, -0.01042]]], [27, 0.00888, [48, 0.16133, [60, 0.13749, -0.02126, 0.1581], [25, -0.00674, -0.04494, 0.06679]], [121, 0.0, [38, 0.17935, -0.1339, -0.02199], [95, 13.0, 0.29045, -0.1572]]], [125, 0.66667, [35, 0.99832, [110, 0.97106, 0.00315, -0.16089], [115, 0.13284, -0.18247, 0.18652]], [111, 0.81426, [59, 0.15764, -0.1693, 0.03461], 0.10439]], [13, 0.99919, [13, 0.9987, [100, -0.00146, 0.02939, -0.0188], [53, 0.62701, -0.08937, 0.5615]], [49, 0.0524, [115, 0.16775, -0.027, 0.25506], [113, 0.90806, -0.20655, 0.0559]]], [40, 3.0, [56, 0.20759, [106, 0.93987, 0.00091, -0.15635], [112, 0.75113, 0.29855, 0.01225]], [62, 0.0, 0.05216, -0.22747]], [13, 0.06157, [49, 0.04191, [32, 0.09223, 0.17595, -0.01964], [108, 0.90806, -0.13278, 0.06848]], [109, 0.18385, [116, 0.23425, -0.01498, -0.30281], [47, -1.14905, -0.02188, 0.03029]]], [6, 9.42142, [13, 0.99919, [100, 0.00381, 0.03171, -0.02127], [49, 0.0524, 0.01921, -0.12415]], [30, 0.24907, [51, 10.4, 0.11172, -0.03775], 0.17683]], [120, -4.78366, [54, 0.61891, [68, 1.88083, -0.01001, 0.16707], [108, 0.84531, -0.13141, 0.02108]], [68, 0.83493, [35, 0.49251, -0.00166, -0.11278], [110, 0.34298, 0.10369, 0.00429]]], [110, 0.78239, [29, 0.95205, [108, 0.97106, -0.0074, 0.1404], [125, -0.25158, -0.30453, -0.05684]], [49, 0.04435, [106, 0.93987, 0.01099, -0.16443], [115, 0.51103, 0.25974, 0.02222]]], [90, -0.01681, [32, 0.40143, [29, 0.05733, -0.03961, -0.18446], 0.12179], [13, 0.99919, [13, 0.9987, 0.0056, 0.1439], [49, 0.0524, 0.03094, -0.11355]]], [37, 1.30188, [112, 0.18574, [49, 0.06011, -0.06307, -0.3544], [59, -0.16513, 0.29537, -0.01728]], [13, 0.09323, [11, 9.34235, -0.01149, -0.15748], [38, 0.17386, 0.15768, 0.01119]]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.13523, -0.05536], -0.23928], [87, -0.14545, [39, 0.61538, -0.01489, -0.19491], [46, 0.23438, 0.04303, -0.00623]]], [68, 1.30373, [47, 4.21797, [40, 2.0, 0.0117, 0.36376], -0.23006], [106, 0.84531, [69, 5.80701, -0.05256, 0.13382], [49, 0.03375, -0.05834, 0.1042]]], [108, 0.02894, [24, 0.02854, [98, 0.65705, -0.20888, -0.01195], 0.07601], [25, 0.00153, [116, 0.72362, 0.0169, -0.10996], [125, -0.12071, 0.05516, -0.05459]]], [110, 0.78239, [17, 0.14273, [13, 0.99919, 0.00708, -0.06655], [73, -0.82403, -0.31629, -0.01269]], [49, 0.04435, [58, 0.24129, 0.00608, -0.17533], [115, 0.51103, 0.23922, 0.02325]]], [78, -1.59263, [110, 0.87674, [103, 0.19662, -0.00475, 0.19119], [30, 0.57536, -0.25632, -0.01161]], [98, 0.65569, [62, 9.875, -0.0474, 0.17111], [26, -0.00372, 0.00849, 0.1988]]], [125, 0.66667, [35, 0.99383, [33, 0.11951, 0.01273, -0.03312], [125, 0.51768, 0.01766, 0.34334]], [111, 0.81426, [57, 0.04757, 0.06279, -0.14298], 0.09752]], [110, 0.78239, [29, 0.95205, [108, 0.97106, -0.00699, 0.12641], [94, 0.04706, -0.05545, -0.29294]], [49, 0.04435, [70, 1.06661, 0.1715, -0.05304], [115, 0.51103, 0.22142, 0.02204]]], [37, 1.30188, [51, 13.6, [82, -0.20091, 0.01123, -0.11678], [45, 0.36659, -0.03157, 0.20493]], [13, 0.09323, [38, 0.22654, -0.00674, -0.14592], [13, 0.32742, 0.07205, 0.0004]]], [29, -0.04329, [111, 0.93987, [35, 0.90217, -0.01814, -0.19316], [51, 12.4, 0.27128, 0.00887]], [106, 0.2703, [53, 0.62701, 0.01621, 0.51481], [106, 0.35308, -0.11215, 0.00735]]], [51, 21.5, [109, 0.84483, [38, 0.12674, -0.06348, 0.0102], 0.22455], [37, 1.075, 0.31022, [63, 3.09104, -0.14044, -0.00606]]], [68, 1.14298, [103, -0.01404, [119, -0.02773, 0.00924, -0.16184], [51, 13.0, -0.02651, 0.13557]], [46, 0.82186, [69, 5.80701, -0.03941, 0.09836], [125, 0.02621, 0.31021, 0.01821]]], [26, 0.02603, [26, 0.00718, [100, 0.01217, 0.02472, -0.01756], [29, 0.02727, -0.07638, 0.15512]], [82, -0.20951, 0.20817, [110, 0.71973, -0.20862, 0.12234]]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.12248, -0.05289], -0.21969], [90, -0.00782, [115, 0.20815, 0.017, -0.05441], [46, 0.23438, 0.04947, -0.00701]]], [37, 1.22915, [49, 0.10372, [23, 0.16804, 0.00805, -0.22036], -0.24942], [63, 1.38629, [90, 0.0, -0.03735, 0.53435], [122, -2.3925, -0.08035, 0.00734]]], [33, 0.08461, [35, 0.58824, [76, -5.42838, -0.02063, 0.47601], [63, 3.68888, -0.14448, 0.04872]], [25, 0.00248, [33, 0.08685, -0.08272, 0.01126], [79, 0.54226, -0.05809, 0.18749]]], [40, 3.0, [60, 0.07773, [106, 0.93987, 0.00133, -0.1536], [128, 0.16178, -0.00943, 0.21294]], [62, 0.0, 0.056, -0.2103]], [125, 0.66667, [26, -0.05826, 0.16632, [37, 1.42164, -0.01375, 0.02065]], [111, 0.81426, [57, 0.04757, 0.05921, -0.13685], 0.08718]], [126, 0.08894, [68, 1.14298, [68, 0.74449, -0.08926, 0.09737], [69, 5.97889, -0.01647, 0.13284]], [112, 0.68845, [127, 0.16573, -0.01446, 0.32916], [51, 13.6, -0.24866, 0.01531]]], [63, 4.8828, [13, 0.32742, [5, 3.90933, -0.04771, 0.12698], [116, 0.05903, -0.11682, 0.00125]], [73, -4.07126, [25, -0.00293, -0.05966, 0.03047], [7, 6.20758, -0.14133, 0.03181]]], [26, 0.02603, [26, 0.00718, [100, 0.01217, 0.02193, -0.01564], [37, 1.33916, -0.15381, -0.00293]], [94, 0.04509, 0.22841, [27, 0.00888, -0.12913, 0.08662]]], [68, 0.74449, [30, -0.39949, [49, 0.03148, 0.05148, -0.03105], [9, 1.03843, -0.15923, 0.01189]], [68, 1.14298, [126, 0.08894, 0.08903, -0.01214], [46, 0.82186, -0.02381, 0.05923]]], [13, 0.06157, [25, -0.00293, [96, -2.89262, -0.17977, -0.01583], [32, 0.09375, 0.13216, -0.04303]], [126, 0.08894, [68, 1.14298, 0.07594, -0.00129], [95, 12.2, -0.17096, -0.00535]]], [10, 0.99846, [28, -0.02083, [35, 0.90217, 0.01366, -0.1981], [94, 0.04463, 0.03791, -0.08695]], [28, 0.08551, [127, 0.33647, 0.14695, -0.07097], [105, 0.40647, -0.14649, 0.00905]]], [116, 0.72362, [115, 0.7744, [106, 0.93987, 0.0037, -0.08277], 0.22495], [0, 6.20859, -0.21366, [0, 7.0184, 0.19743, -0.1186]]], [58, -0.09915, [45, 0.36659, [38, 0.1558, -0.34912, -0.02152], 0.14723], [125, -0.12071, [39, 0.53846, 0.01146, 0.25146], [114, 0.15469, 0.12116, -0.01306]]], [45, 0.1201, [116, 0.46178, [9, 1.15385, 0.00877, -0.06998], [104, 2.51971, -0.12706, 0.05596]], [109, 0.46572, [111, 0.24887, -0.15332, 0.03791], [112, 0.28027, 0.40214, 0.05162]]], [125, 0.66667, [45, 0.1201, [36, 0.125, -0.06616, 0.00283], [96, -2.9728, -0.01696, 0.14186]], [1, 6.78056, [57, 0.04757, 0.05159, -0.15864], [95, 12.9, 0.19034, -0.05763]]], [68, 0.74449, [39, 0.5, [68, 0.43765, 0.03084, -0.04393], -0.14447], [59, -0.16513, [76, -2.79957, 0.28349, -0.03487], [60, -0.05743, -0.2173, 0.00531]]], [82, -0.29791, [94, 0.05024, [49, 0.02549, -0.14129, 0.02264], -0.20244], [117, -3.58033, [75, -3.75212, 0.00641, 0.1621], [71, -3.37717, -0.14766, 0.00105]]], [33, 0.08461, [35, 0.58824, [0, 2.30259, -0.02967, 0.41776], [32, 0.09223, 0.08428, -0.07475]], [25, 0.00248, [33, 0.08685, -0.07704, 0.01028], [79, 0.54226, -0.0525, 0.16697]]], [116, 0.72362, [115, 0.7744, [108, 0.97106, -0.0031, 0.11447], 0.20386], [0, 6.20859, -0.19998, [55, 0.28127, 0.17421, -0.11427]]], [40, 3.0, [41, 4.0, [46, 0.93357, 0.00461, -0.06349], [54, 0.68035, -0.07378, 0.23123]], [73, 0.68253, -0.18158, 0.07465]], [63, 4.8828, [13, 0.32742, [33, 0.08461, 0.27942, 0.0314], [25, -0.00135, 0.02679, -0.02484]], [73, -4.07126, [25, -0.00293, -0.04974, 0.02647], [7, 6.20758, -0.12866, 0.02731]]], [48, 0.24141, [17, 0.21434, [105, 0.90806, 0.00494, -0.09462], [59, 0.15764, -0.11973, 0.40158]], [120, -2.92876, [0, 3.89182, 0.05231, -0.18613], [62, 11.8, -0.02121, 0.19702]]], [51, 21.5, [109, 0.84483, [119, -0.0129, 0.02778, -0.01278], 0.20534], [37, 1.075, 0.27139, [62, 9.875, -0.16138, -0.01776]]], [112, 0.21761, [119, -0.00757, [46, 0.11535, 0.2562, -0.01879], [0, 3.73767, -0.04199, -0.31141]], [59, -0.16513, 0.20731, [11, 6.19975, -0.05427, 0.01032]]], [29, -0.04329, [111, 0.93987, [111, 0.05975, 0.10709, -0.02932], [51, 12.4, 0.24448, 0.01637]], [106, 0.2703, [22, -0.01303, 0.43548, 0.00768], [106, 0.35308, -0.1062, 0.00746]]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.10854, -0.04896], -0.18371], [90, -0.00782, [18, 0.06681, -0.00473, -0.12657], [115, 0.01004, -0.09688, 0.01832]]], [125, 0.66667, [26, -0.05826, 0.15582, [48, 0.16133, -0.01218, 0.01793]], [111, 0.81426, [57, 0.04757, 0.05391, -0.11983], 0.07408]], [26, 0.02603, [26, 0.00718, [100, 0.01217, 0.01923, -0.01399], [29, 0.02727, -0.06256, 0.14202]], [94, 0.04509, 0.21079, [27, 0.00888, -0.12114, 0.08125]]], [32, 0.09819, [15, 0.04464, [22, 0.03308, -0.02011, 0.14711], [49, 0.03583, -0.03116, -0.29591]], [25, -6e-05, [32, 0.09994, 0.24694, 0.01888], [125, -0.06667, 0.03603, -0.04112]]], [125, -0.37067, [109, 0.24742, [67, 4.56044, 0.22026, -0.0378], [97, 4.5669, 0.11578, -0.09473]], [128, -0.15545, [4, 4.05859, -0.05435, 0.10324], [102, -1.64779, -0.21192, -0.00048]]], [16, -0.07059, [51, 27.1, [38, 0.12674, -0.23432, -0.00042], -0.19986], [16, -0.03757, [122, -3.07838, 0.326, 0.03129], [28, -0.14487, 0.08241, -0.00942]]], [47, 0.75239, [70, 1.06661, [14, -0.01143, -0.01543, 0.04534], [38, 0.13972, -0.25601, -0.03956]], [112, 0.43507, [67, 3.818, -0.03244, 0.54576], [69, 5.97889, -0.01054, 0.15415]]], [110, 0.78239, [29, 0.95205, [13, 0.99919, 0.00636, -0.05466], [125, -0.25158, -0.27101, -0.03259]], [0, 4.91723, [49, 0.03148, 0.01993, 0.28264], [107, 0.65702, -0.15576, 0.02857]]], [32, 0.09819, [15, 0.04464, [22, 0.03308, -0.01968, 0.13318], [49, 0.03583, -0.02867, -0.27328]], [25, -6e-05, [98, 0.64103, -0.02766, 0.05884], [125, -0.06667, 0.03381, -0.03707]]], [11, 8.51919, [29, -0.04329, [79, -3.7781, -0.00972, -0.12584], [59, -0.00084, 0.23869, 0.01705]], [34, 8.0, [24, 0.00623, -0.07608, 0.00062], [81, -0.14636, 0.0042, 0.13395]]], [106, 0.84531, [47, 6.42308, [57, 0.07832, 0.00457, -0.04471], [11, 8.30946, -0.01201, -0.34121]], [96, -2.9728, [48, 0.10789, -0.14606, 0.02244], [126, 0.02824, 0.03409, 0.35973]]], [68, 0.74449, [17, -0.04, [51, 13.6, 0.03524, -0.04638], [9, 1.03843, -0.13898, 0.02481]], [51, 7.2, [25, -0.00083, 0.02251, -0.06205], [115, 0.20815, 0.04593, -0.00336]]], [10, 0.99846, [28, -0.02083, [38, 0.10363, 0.19281, 4e-05], [94, 0.04463, 0.03346, -0.0763]], [11, 6.43294, [30, 0.24907, -0.30636, -0.00385], [111, 0.18574, 0.20469, 0.01374]]], [48, 0.24141, [75, 3.30268, [72, 2.28326, 0.00373, -0.20122], [48, 0.10789, -0.00531, 0.30431]], [90, 0.03043, [55, 0.28127, -0.03013, -0.19723], 0.1438]], [110, 0.78239, [17, 0.14273, [13, 0.99919, 0.00596, -0.05343], [73, -0.82403, -0.2691, -0.00239]], [49, 0.04435, [58, 0.24129, 0.00712, -0.15163], [115, 0.51103, 0.19568, 0.01721]]], [63, 5.62039, [7, 4.90527, [7, 4.29046, -0.0179, 0.09808], [38, 0.1558, -0.08025, 0.00807]], [19, -0.0215, [115, 0.11717, 0.2024, -0.01619], [119, -0.00757, -0.16397, -0.02932]]], [45, 0.1201, [89, 0.0265, [48, 0.07722, -0.14421, 0.00313], [71, -3.90101, 0.01815, -0.16976]], [109, 0.46572, [111, 0.24887, -0.13639, 0.03838], [46, 0.06663, 0.28289, 0.03488]]], [125, 0.66667, [35, 0.99383, [23, 0.20686, -0.00018, -0.16036], [13, 0.83168, -0.10741, 0.11434]], [7, 7.35676, [57, 0.04757, 0.06279, -0.13615], 0.06644]], [25, 0.01171, [26, 0.02603, [116, 0.72362, 0.00199, -0.08813], [82, -0.20951, 0.20486, 0.0025]], [6, 7.58051, [76, -4.61145, -0.01313, -0.24107], 0.0742]], [47, 0.75239, [59, 0.00712, [81, -0.06884, 0.00172, -0.16144], [97, 8.07489, -0.21428, 0.0251]], [112, 0.43507, [67, 3.818, -0.02885, 0.50284], [69, 5.97889, -0.00974, 0.13715]]], [106, 0.84531, [47, 6.42308, [68, 1.30373, 0.00973, -0.02102], [111, 0.5, -0.00412, -0.29985]], [96, -2.9728, [48, 0.10789, -0.13008, 0.01983], [126, 0.02824, 0.03412, 0.32966]]], [68, 0.74449, [30, -0.39949, [111, 0.46919, -0.05587, 0.01749], [24, 0.00623, -0.16544, -0.01757]], [68, 1.14298, [13, 0.99919, 0.04971, -0.041], [83, -0.16963, 0.12887, -0.01346]]], [47, 0.75239, [70, 1.06661, [115, 0.51103, 0.00639, -0.12833], [94, 0.04463, 0.0682, -0.11453]], [112, 0.43507, [67, 3.818, -0.02623, 0.46138], [41, 1.0, 0.1028, -0.01066]]], [103, -0.01404, [119, -0.00757, [11, 9.9054, -0.0123, 0.11116], [67, 4.4229, -0.06078, -0.33294]], [105, 0.21759, 0.29914, [11, 6.43294, -0.05134, 0.01244]]], [11, 8.51919, [29, -0.04329, [79, -3.7781, -0.0095, -0.11126], [31, -0.02988, 0.19571, 0.01378]], [34, 8.0, [37, 1.51241, -0.07433, 0.00067], [106, 0.33465, -0.00603, 0.1006]]], [32, 0.09819, [117, -3.58033, [44, 0.0, -0.0073, 0.15509], [104, 0.19423, -0.2206, -0.02482]], [25, -6e-05, [32, 0.09994, 0.21342, 0.01537], [125, -0.06667, 0.03136, -0.03304]]], [45, 0.1201, [98, 0.66543, [48, 0.07722, -0.129, 0.00231], [81, -0.17576, 0.00512, -0.16685]], [53, 0.5312, [125, -0.06667, 0.10486, -0.07393], [89, 0.0265, 0.03752, 0.27928]]], [13, 0.06157, [48, 0.20961, [25, -0.00293, -0.10144, 0.02604], -0.18969], [7, 4.90527, [3, 4.2017, -0.00388, 0.10932], [38, 0.1558, -0.0697, 0.0065]]], [48, 0.24141, [17, 0.21434, [95, 12.4, -0.02875, 0.01058], [116, 0.49477, -0.06417, 0.39696]], [120, -2.92876, [0, 3.89182, 0.05115, -0.17017], [62, 11.8, -0.01968, 0.18213]]], [51, 21.5, [109, 0.84483, [49, 0.10372, 0.00584, -0.07088], 0.17976], [37, 1.075, 0.24916, [63, 3.09104, -0.11701, -0.00457]]], [38, 1.42285, [110, 0.78239, [116, 0.46178, 0.00201, -0.06665], [96, -2.9728, 0.00556, 0.12703]], [11, 9.47111, [8, 5.90301, -0.02493, -0.19606], [1, 7.28057, -0.03992, 0.12883]]], [40, 3.0, [35, 0.99383, [48, 0.07722, -0.0678, 0.00182], [95, 13.3, 0.0931, -0.09832]], [62, -0.6, 0.08092, -0.18147]], [125, 0.66667, [35, 0.99383, [23, 0.20686, -0.00019, -0.15111], [13, 0.7775, -0.12266, 0.10053]], [22, 0.09587, [75, -2.17968, -0.13465, 0.12405], [67, 5.1279, -0.01099, -0.25385]]], [26, 0.02603, [26, 0.00718, [68, 1.14298, 0.01958, -0.00959], [37, 1.33916, -0.12968, -0.00219]], [94, 0.04509, 0.1858, [27, 0.00761, -0.11778, 0.07478]]], [25, 0.01171, [26, 0.02603, [116, 0.72362, 0.0019, -0.08029], [10, 0.98482, 0.20854, 0.01685]], [6, 7.58051, [76, -4.61145, -0.01241, -0.23206], 0.0722]], [49, 0.07633, [61, 0.01783, [106, 0.93987, 0.00982, -0.07488], [2, 6.59167, -0.10669, 0.14566]], [108, 0.81426, 0.2651, [111, 0.05975, 0.17775, -0.00505]]], [82, -0.29791, [87, -0.14545, [49, 0.04692, 0.10105, -0.049], [48, 0.1436, -0.03899, -0.16203]], [27, 0.00888, [48, 0.16133, -0.00667, 0.03041], [38, 0.17935, -0.08855, -0.00137]]], [6, 8.587, [6, 8.31841, [48, 0.21954, 0.00392, -0.04543], [0, 6.57088, 0.04662, 0.21965]], [6, 9.12197, [108, 0.62472, -0.0077, -0.13851], [46, 0.26772, -0.08848, 0.07307]]], [54, 0.14676, [24, 0.06627, [111, 0.5, -0.09138, 0.00069], [96, -3.25613, 0.14192, -0.0285]], [108, 0.09194, 0.16364, [32, 0.65325, -0.00022, 0.09343]]], [20, 0.00306, [30, -0.03076, [39, 0.53846, -0.00377, 0.15966], [109, 0.8757, -0.1171, 0.20587]], [20, 0.00776, [107, 0.5304, 0.06221, 0.38511], [11, 6.19975, -0.07676, 0.00917]]], [11, 8.51919, [29, -0.04329, [111, 0.05975, 0.09889, -0.03635], [59, -0.00084, 0.20797, 0.01436]], [34, 8.0, [24, 0.00623, -0.06557, 0.00394], [81, -0.14636, -0.00111, 0.11479]]], [125, 0.66667, [35, 0.99383, [47, 8.97494, -0.00543, 0.08837], [125, 0.51768, 0.01688, 0.27006]], [22, 0.09587, [75, -2.17968, -0.12198, 0.10902], [67, 5.1279, -0.01058, -0.23421]]], [38, 1.42285, [75, 3.30268, [72, 2.28326, 0.00256, -0.18064], [111, 0.43665, -0.00844, 0.24536]], [111, 0.87674, [19, -0.02645, -0.17447, -0.035], [114, 0.97106, -0.06045, 0.13997]]], [51, 21.5, [109, 0.84483, [17, -0.02671, 0.0266, -0.00735], 0.16744], [37, 1.075, 0.2206, [63, 3.09104, -0.1069, -0.00363]]], [126, 0.08894, [63, 2.70805, [95, 12.35, 0.36579, 0.01881], [35, 0.9375, 0.01116, -0.04122]], [90, 0.03043, [56, 0.27288, -0.01277, 0.17452], [26, 0.00106, -0.38297, 0.01585]]], [49, 0.0133, [24, 0.02854, [98, 0.65705, -0.20063, -0.0167], 0.09756], [63, 4.72739, [13, 0.32742, 0.074, -0.00266], [2, 3.7612, 0.00976, -0.06411]]], [68, 0.83493, [67, 3.818, 0.14035, [37, 1.35656, -0.12342, -0.01279]], [122, -4.42463, 0.15002, [6, 6.04737, -0.02759, 0.01369]]], [25, 0.01171, [26, 0.02603, [116, 0.72362, 0.00196, -0.07499], [76, -1.54944, 0.15835, -0.01812]], [24, 0.05559, [61, -0.01558, 0.0325, -0.18944], 0.08801]], [49, 0.07633, [61, 0.01783, [106, 0.93987, 0.00874, -0.06959], [3, 5.97177, -0.11223, 0.06732]], [108, 0.81426, 0.24369, [107, 0.71941, 0.03431, -0.05285]]], [106, 0.84531, [47, 6.42308, [57, 0.07832, 0.00378, -0.03927], [4, 5.3025, 0.00533, -0.26364]], [96, -2.9728, [45, 0.28863, 0.02613, -0.09728], [126, 0.02255, 0.01283, 0.26712]]], [110, 0.71973, [17, 0.0677, [45, 0.65325, -0.00377, 0.12882], [26, -0.00513, -0.21926, 0.03002]], [76, -2.97274, [53, 0.60582, -0.20166, 0.11466], [0, 4.91723, 0.15497, 0.01615]]], [20, 0.00306, [30, -0.03076, [39, 0.53846, -0.00371, 0.14753], [102, -0.24629, -0.31409, -0.04111]], [20, 0.00776, [24, 0.03326, 0.25421, -0.04462], [54, 0.4114, -0.03271, 0.02015]]], [82, -0.29791, [97, 6.06852, [109, 0.40323, -0.06314, 0.1113], [30, -0.39949, -0.00129, -0.14327]], [92, 0.24658, [46, 0.96071, -0.02092, 0.17939], [13, 0.99919, 0.02113, -0.041]]], [40, 3.0, [83, 0.93751, [79, -0.66484, 0.00069, -0.12246], [105, 0.84531, 0.13088, -0.00261]], [62, -0.6, 0.07638, -0.16829]], [13, 0.06157, [49, 0.04191, [32, 0.09223, 0.14955, -0.01417], [38, 0.22654, -0.04042, -0.18473]], [51, 6.5, [25, -0.00184, 0.03727, -0.05927], [25, -0.0136, -0.04193, 0.01736]]], [32, 0.09819, [15, 0.03547, [25, 0.0003, -0.04868, 0.05747], [25, 0.0003, -0.0049, -0.23884]], [25, -6e-05, [38, 0.17386, 0.14097, 0.00988], [19, 0.15398, -0.00259, -0.11315]]], [47, 0.75239, [70, 1.06661, [110, 0.78239, -0.00382, 0.11563], [27, -0.02161, 0.14333, -0.09149]], [112, 0.43507, [67, 3.818, -0.02085, 0.42218], [69, 5.97889, -0.00804, 0.12503]]], [6, 8.587, [6, 8.31841, [107, 0.93987, 0.00017, -0.13951], [115, 0.18764, 0.00553, 0.14068]], [125, 0.13574, [9, 1.12, -0.0227, 0.22853], [63, 3.46574, -0.14954, 0.01184]]], [51, 21.5, [109, 0.84483, [17, -0.02671, 0.02504, -0.00678], 0.1526], [37, 1.075, 0.20331, [62, 9.875, -0.13191, -0.01284]]], [126, 0.08894, [13, 0.7775, [41, 4.0, -0.00077, -0.20248], [112, 0.34298, 0.37281, 0.02991]], [60, 0.10336, [21, 0.12126, -0.01066, -0.26753], [112, 0.75113, 0.31022, -0.05083]]], [68, 0.83493, [67, 3.818, 0.12612, [37, 1.35656, -0.11353, -0.01218]], [122, -4.42463, 0.13829, [37, 1.11999, -0.0467, 0.00779]]], [106, 0.84531, [47, 6.42308, [94, 0.04575, 0.01479, -0.01195], [4, 5.3025, 0.00769, -0.24961]], [105, 0.84531, [5, 4.80555, -0.10788, 0.24967], [30, 0.35667, -0.12706, 0.0269]]], [6, 8.587, [6, 8.31841, [14, -0.01143, -0.02163, 0.01032], [0, 6.57088, 0.0366, 0.18901]], [125, 0.13574, [9, 1.12, -0.02096, 0.20895], [63, 3.46574, -0.1414, 0.01004]]], [38, 1.42285, [17, 0.21434, [47, 2.2008, 0.0074, -0.02715], [87, 0.1854, -0.02725, 0.25257]], [111, 0.87674, [6, 8.44047, -0.02164, -0.14239], [114, 0.97106, -0.05082, 0.12586]]], [125, 0.66667, [35, 0.99383, [23, 0.20686, -0.00018, -0.13736], [13, 0.7775, -0.11085, 0.09015]], [58, 0.04975, 0.08115, [21, -0.00125, 0.10166, -0.09537]]], [115, 0.20815, [115, 0.18764, [120, -3.14625, 0.02776, -0.0241], [69, 4.23411, -0.12103, 0.35068]], [14, -0.01516, [27, -0.00526, -0.23732, -0.00985], [18, -0.05397, 0.13157, -0.00617]]], [59, -0.16513, [112, 0.24713, [19, -0.12093, 0.03529, -0.11414], 0.2066], [11, 6.19975, [125, 0.40415, -0.06187, 0.14332], [90, -0.00782, -0.01779, 0.01293]]], [125, 0.66667, [26, -0.05826, 0.13216, [37, 1.42164, -0.01098, 0.01577]], [22, 0.09587, [75, -2.17968, -0.10203, 0.09513], [67, 5.1279, -0.00867, -0.21013]]], [82, -0.29791, [33, 0.08883, 0.08715, [115, 0.00428, 0.06622, -0.09775]], [119, -0.11253, [22, -0.08407, 0.11862, -0.04755], [13, 0.99919, 0.00556, -0.03613]]], [11, 8.51919, [111, 0.5, [9, 0.76571, -0.05682, 0.00868], [49, 0.07633, 0.02776, 0.33857]], [34, 8.0, [37, 1.51241, -0.06371, 0.00282], [60, -0.00299, 0.00453, 0.12883]]], [26, 0.00718, [100, -0.00146, [59, 0.02265, 0.01112, 0.25073], [105, 0.46919, -0.11347, 0.00057]], [7, 7.0111, [8, 6.16759, -0.02031, -0.32512], [33, 0.23052, 0.01417, 0.23588]]], [51, 21.5, [109, 0.84483, [17, -0.02671, 0.02584, -0.00718], 0.14039], [37, 1.075, 0.18495, [25, 0.00383, -0.05167, 0.081]]], [68, 0.83493, [125, 0.34211, [7, 3.93183, 0.14863, -0.02036], -0.17272], [106, 0.2703, [13, 0.99919, 0.10375, -0.06666], [18, -0.06648, 0.0862, -0.00773]]], [110, 0.71973, [82, -0.10551, [77, -2.21531, -0.0017, 0.14895], [10, 0.99846, -0.21917, -0.0124]], [29, -0.13523, 0.1433, [112, 0.46534, -0.20861, 0.01831]]], [38, 1.42285, [75, 3.30268, [72, 2.28326, 0.00229, -0.16356], [111, 0.43665, -0.00633, 0.21534]], [112, 0.90806, -0.13746, [19, -0.03351, -0.12456, 0.01921]]], [40, 3.0, [55, 0.14889, [106, 0.93987, 0.0007, -0.09814], [54, 1.74554, 0.08375, -0.0845]], [62, -0.6, 0.07317, -0.15708]], [31, 1.52683, [31, 1.15868, [56, 0.27288, -0.00388, 0.09835], [114, 0.81421, -0.01082, 0.18461]], [53, 0.82506, [104, 3.57861, -0.1047, 0.01722], -0.19109]], [26, 0.00718, [107, 0.93987, [107, 0.59312, -0.00439, 0.02692], [38, 0.12674, -0.19435, -0.00633]], [7, 7.0111, [8, 6.16759, -0.02018, -0.29652], [33, 0.23052, 0.01059, 0.21811]]], [111, 0.56294, [111, 0.5, [9, 0.76571, -0.05236, 0.00875], [26, 0.00106, 0.23587, -0.03469]], [34, 8.0, [110, 0.56294, -0.08277, -0.0092], [60, -0.00299, 0.00659, 0.14905]]], [108, 0.97106, [49, 0.10372, [61, 0.039, -0.00289, 0.06703], [11, 8.42162, -0.17946, 0.00383]], [128, 0.02243, [48, 0.15441, -0.19196, 0.07341], 0.19202]], [31, 1.52683, [31, 1.15868, [105, 0.84531, 0.00382, -0.05379], [114, 0.81421, -0.01146, 0.16805]], [53, 0.82506, [104, 3.57861, -0.09805, 0.01458], -0.18109]], [6, 8.587, [6, 8.31841, [48, 0.21954, 0.00454, -0.04111], [115, 0.18764, -0.00048, 0.12245]], [6, 9.12197, [62, 3.8, -0.01069, -0.13645], [46, 0.26772, -0.0758, 0.06168]]], [40, 3.0, [40, 2.0, [26, 0.02603, -0.00266, 0.0652], [87, 0.1854, -0.07399, 0.34007]], [62, -0.6, 0.06214, -0.14585]], [33, 0.08293, [25, 0.00248, [97, 8.07489, 0.05732, -0.13505], 0.20909], [32, 0.09819, [117, -3.58033, 0.00506, -0.08621], [49, 0.02549, -0.02921, 0.01192]]], [108, 0.65702, [54, 1.47249, [55, 0.19641, -0.00164, 0.18138], 0.18467], [95, 12.2, [19, 0.02331, -0.26411, 0.01288], [32, 0.40143, -0.01525, 0.07577]]], [115, 0.20815, [27, -0.00408, [41, 3.0, 0.03389, 0.25728], [41, 3.0, -0.00027, -0.17359]], [54, 0.4114, [26, -0.00681, -0.24073, 0.00193], [49, 0.05749, 0.04487, -0.02244]]], [26, 0.00718, [68, 1.14298, [97, 8.07489, -0.00997, 0.0628], [91, 0.07466, 0.03743, -0.02285]], [7, 7.0111, [8, 6.16759, -0.01972, -0.27682], [98, 0.65, -0.01415, 0.17626]]], [126, 0.08894, [97, 13.61775, [13, 0.7775, 0.00035, 0.05965], [25, -6e-05, -0.13051, 0.01198]], [90, 0.03043, [19, 0.03713, 0.00569, -0.12096], [26, 0.00106, -0.33859, 0.02426]]], [126, 0.05872, [101, 0.00507, [32, 0.09375, 0.08471, -0.16278], [101, 0.01854, 0.09839, -0.00649]], [126, 0.06719, [19, 0.03045, 0.01662, 0.21017], [58, 0.33646, -0.00783, 0.19857]]], [115, 0.20815, [115, 0.18764, [120, -3.14625, 0.02625, -0.02225], [100, -0.00734, 0.45056, -0.03588]], [54, 0.4114, [45, 0.28863, -0.01724, -0.27357], [49, 0.05749, 0.04099, -0.02075]]], [116, 0.09895, [82, -0.20091, [23, 0.02734, -0.0064, 0.15008], [11, 7.86351, -0.26702, -0.07408]], [63, 4.72739, [7, 4.90527, 0.0761, -0.00268], [7, 6.20758, -0.05996, 0.05282]]], [127, 0.33647, [47, 0.75239, [70, 1.06661, 0.00227, -0.06026], [67, 3.818, -0.03761, 0.13184]], [37, 1.42164, [96, -3.25613, -0.21944, -0.02055], [26, -0.00587, -0.02854, 0.04516]]], [68, 0.83493, [39, 0.15385, 0.10174, [107, 0.21676, 0.08567, -0.03824]], [106, 0.29682, [13, 0.99919, 0.08196, -0.06305], [69, 5.80701, -0.01247, 0.04741]]], [11, 6.43294, [60, -0.02829, 0.1729, [128, -0.0042, -0.13585, -0.00726]], [111, 0.12326, 0.13889, [113, 0.01852, 0.10872, 0.00017]]], [82, -0.29791, [87, -0.14545, [128, -0.15545, 0.11059, -0.02584], [24, 0.05559, -0.11063, 0.01159]], [121, -0.05251, [46, 0.56451, 0.18796, 0.00328], [105, 0.18574, -0.0458, 0.00417]]], [18, -0.00699, [70, 0.938, [49, 0.03999, 0.03497, -0.03576], [102, -0.15154, 0.38114, 0.0255]], [97, 4.5669, [68, 1.53462, -0.1406, 0.01986], [111, 0.56294, 0.01948, -0.03059]]], [17, -0.02671, [38, 0.12674, -0.17109, [31, -0.10139, -3e-05, 0.15729]], [70, 0.938, [49, 0.03999, 0.02445, -0.08293], [102, -0.19538, 0.19044, -0.00281]]], [18, -0.00699, [18, -0.01314, [79, -2.81026, -0.01493, 0.05252], [46, 0.09046, 0.2836, -0.01266]], [97, 4.5669, [128, -0.15545, 0.04165, -0.12459], [61, 0.07156, 0.00356, -0.13824]]], [49, 0.07633, [61, 0.01783, [106, 0.93987, 0.00711, -0.06287], [8, 5.90301, -0.09204, 0.06878]], [108, 0.81426, 0.21541, [48, 0.13982, -0.04625, 0.0352]]], [116, 0.09895, [82, -0.20091, [23, 0.02734, -0.00705, 0.13515], [62, -9.8, -0.24011, -0.06792]], [32, 0.09677, [106, 0.61404, -0.08073, 0.06919], [32, 0.13779, 0.03771, -0.00723]]], [126, 0.06121, [112, 0.31129, [58, -0.00719, -0.18999, -0.09002], [112, 0.40647, 0.12865, -0.01343]], [126, 0.06719, [10, 1.03713, 0.03407, 0.26839], [10, 1.05871, 0.00467, -0.08]]], [61, 0.039, [108, 0.84531, [49, 0.07633, -0.00368, 0.09043], [37, 1.61051, -0.18737, 0.09501]], [30, 0.57536, [37, 1.22915, -0.06034, 0.08694], [106, 0.87674, -0.2348, 0.06662]]], [126, 0.06121, [46, 0.82186, [47, 6.42308, -0.01903, -0.25599], [125, -0.01239, 0.25198, 0.01365]], [126, 0.06719, [19, 0.03045, 0.03679, 0.26531], [58, 0.33646, -0.00631, 0.18733]]], [39, 0.38462, [13, 0.03798, -0.12253, [32, 0.13779, 0.0368, -0.01034]], [9, 0.54089, -0.16455, [58, -0.20975, 0.1212, -0.00709]]], [116, 0.09895, [82, -0.20091, [48, 0.12121, 0.06572, -0.01396], [45, 0.10113, -0.06246, -0.23928]], [46, 0.14558, [106, 0.2703, 0.21454, 0.00731], [61, 0.07156, -0.00012, -0.15431]]], [108, 0.97106, [49, 0.10372, [61, 0.039, -0.00314, 0.0609], [11, 8.42162, -0.1559, 0.01509]], [128, 0.02243, [48, 0.15441, -0.16026, 0.06821], 0.17562]], [108, 0.97106, [49, 0.10372, [61, 0.039, -0.00289, 0.05606], [11, 8.42162, -0.14373, 0.01392]], [78, -2.38403, [111, 0.31155, 0.2556, -0.06315], -0.13217]], [17, -0.02671, [38, 0.12674, -0.15272, [31, -0.10139, -0.00015, 0.14465]], [70, 0.938, [99, 0.37591, -0.06038, 0.06944], [102, -0.19538, 0.1701, -0.00197]]], [18, -0.00699, [53, 0.94136, [16, 0.01454, 0.02103, -0.03539], 0.13295], [97, 4.5669, [128, -0.15545, 0.04015, -0.11689], [111, 0.56294, 0.01771, -0.02967]]], [10, 0.99846, [28, -0.02083, [38, 0.10363, 0.17532, 0.00194], [94, 0.04463, 0.02724, -0.06793]], [68, 1.75729, [87, 0.00424, -0.01052, 0.11051], [13, 0.59737, -0.08734, 0.02078]]], [33, 0.08293, [102, -0.15154, 0.25068, [69, 4.47734, -0.07231, 0.08724]], [32, 0.09819, [117, -3.58033, 0.00537, -0.07814], [25, -6e-05, 0.02055, -0.01258]]], [46, 0.93357, [39, 0.76923, [23, 0.20686, 0.00298, -0.14477], 0.1388], [25, -0.00135, [104, 3.57861, -0.0059, 0.19973], [96, -3.14177, 0.01285, -0.12919]]], [110, 0.71973, [17, 0.0677, [32, 0.65325, -0.00299, 0.11278], [26, -0.00513, -0.18963, 0.02479]], [76, -2.97274, [53, 0.60582, -0.17617, 0.10179], [0, 4.91723, 0.14234, 0.01244]]], [51, 21.5, [62, 2.4, [11, 7.34254, -0.04137, 0.01022], [78, -2.51547, 0.07467, -0.04911]], [17, -0.01231, [31, -0.27193, 0.00304, -0.18221], [127, 0.10947, 0.11074, -0.03892]]], [107, 0.59312, [3, 5.03938, [96, -2.68752, -0.00403, 0.08895], [20, -0.04031, 0.0138, -0.13302]], [78, -2.68118, [60, 0.02692, 0.00854, 0.29001], [51, 16.1, 0.02279, -0.03641]]], [68, 0.83493, [125, 0.34211, [7, 3.93183, 0.11911, -0.0185], -0.15422], [59, -0.16513, 0.12179, [60, -0.05743, -0.18758, 0.00416]]], [11, 6.43294, [60, -0.02829, 0.15735, [128, -0.0042, -0.12662, -0.0066]], [106, 0.84531, [47, 6.42308, 0.00112, -0.10859], [29, 0.26792, 0.1491, 0.00283]]], [46, 0.93357, [39, 0.76923, [23, 0.20686, 0.00311, -0.13254], 0.12582], [38, 0.1558, [90, 0.00429, -0.01817, -0.3065], [5, 6.4557, -0.00984, 0.17701]]], [40, 3.0, [83, 0.93751, [79, -0.66484, 0.00058, -0.10184], [105, 0.84531, 0.11272, -0.00312]], [105, 0.81426, -0.17363, 0.02109]], [13, 0.06157, [15, 0.04464, [28, -0.02083, 0.0208, -0.10418], [51, 11.0, 0.13, -0.0273]], [13, 0.32742, [18, 0.05422, 0.00957, 0.14239], [116, 0.05903, -0.08872, -0.00011]]]]), (8.00947, 0.07, [[74, -4.2365, [8, 2.66275, [8, 1.97089, -3.1942, -2.42652], [8, 3.24824, -1.74395, [45, 0.28863, -1.12413, -0.21518]]], [0, 5.5835, [118, -3.12566, [2, 4.1795, -0.57591, 0.02679], [38, 1.03592, 0.75188, -0.21966]], [47, 6.42308, [38, 0.40362, 1.64848, 0.59272], [77, 1.07028, 2.21588, 3.51289]]]], [74, -4.2365, [0, 2.63906, [74, -6.25103, -2.97775, -2.24553], [8, 3.51469, [74, -5.0338, -1.66934, -1.27884], [45, 0.28863, -0.97132, -0.20097]]], [0, 5.5835, [118, -3.12566, [2, 4.1795, -0.53614, 0.02493], [25, -0.03393, -0.21273, 0.69855]], [47, 6.42308, [38, 0.40362, 1.53347, 0.55163], [77, 1.07028, 2.06449, 3.27308]]]], [74, -4.2365, [8, 2.66275, [8, 1.97089, -2.77281, -2.10001], [8, 3.74393, [8, 3.24824, -1.51071, -1.11019], [34, 2.0, -0.16934, -0.82873]]], [0, 5.5835, [0, 4.79579, [59, 0.15764, -0.17304, 0.93087], [75, -3.23498, 0.11413, 0.70848]], [47, 6.42308, [8, 6.33655, 0.79631, 1.61797], [77, 1.07028, 1.92344, 3.04965]]]], [74, -4.2365, [0, 2.63906, [74, -6.25103, -2.58505, -1.94312], [8, 3.74393, [74, -4.81853, -1.36315, -0.96887], [70, 0.75775, -0.80684, -0.28896]]], [8, 6.16759, [0, 5.05625, [63, 4.72739, 0.1203, -0.41795], [35, 0.58824, 0.23295, 0.94104]], [36, 0.36674, [59, 0.07253, 1.7072, 2.61204], [105, 0.84531, 1.11499, 0.30204]]]], [74, -4.01655, [113, 0.15301, [120, -5.70917, [118, -6.30667, -2.44413, -1.97606], [79, -4.92919, -1.6207, -1.21579]], [74, -4.39438, [63, 1.79176, -0.39547, -1.0112], [33, 0.16288, -0.50324, 0.0641]]], [8, 6.16759, [0, 5.05625, [59, 0.15764, -0.02547, 0.90336], [59, 0.07253, 0.52088, 1.33199]], [35, 0.56626, [67, 5.84644, 0.18465, 0.9167], [59, 0.07253, 1.55621, 2.43173]]]], [74, -3.82442, [113, 0.15301, [120, -5.70917, [74, -6.25103, -2.26206, -1.81354], [79, -4.92919, -1.50865, -1.13501]], [74, -4.39438, [32, 0.2399, -0.94203, -0.37782], [63, 1.79176, 0.13768, -0.43616]]], [8, 6.16759, [0, 5.05625, [25, -0.0136, -0.42327, 0.18946], [47, 6.42308, 0.52174, 1.4544]], [35, 0.54143, [67, 5.84644, 0.13915, 0.82812], [59, 0.07253, 1.43621, 2.26386]]]], [74, -3.65308, [8, 2.98269, [107, 0.09183, [118, -6.30667, -2.11315, -1.71115], -1.35028], [74, -4.39438, [63, 1.79176, -0.3428, -0.87436], [128, -0.13653, 0.0063, -0.39532]]], [8, 6.16759, [35, 0.45548, [69, 4.47734, -0.45427, 0.13359], [74, -2.50682, 0.22036, 0.86475]], [36, 0.36674, [59, 0.07253, 1.38104, 2.10758], [102, 1.24941, 0.87948, 0.19329]]]], [74, -3.65308, [113, 0.15301, [0, 2.07944, -1.89995, [73, -5.6282, -1.44906, -1.15138]], [8, 3.90737, [73, -4.67178, -0.89456, -0.61679], [127, -0.39749, -0.51143, -0.09841]]], [8, 6.33655, [118, -0.19928, [37, 2.4384, 0.42699, -0.2655], [54, 0.56172, 0.58271, 1.50932]], [35, 0.54143, [67, 5.84644, 0.16731, 0.77936], [41, 4.0, 1.4278, 2.59185]]]], [74, -4.2365, [8, 2.66275, [8, 1.97089, -1.81848, [73, -5.6282, -1.424, -1.09342]], [8, 3.24824, [113, 0.15301, -1.08519, -0.87646], [45, 0.28863, -0.62949, -0.07641]]], [8, 5.62632, [63, 4.72739, [116, 0.42017, 0.10728, 0.70001], [67, 4.12537, -0.51173, -0.02637]], [36, 0.43374, [72, 0.37996, 1.01282, 1.78194], [69, 4.85398, -0.07946, 0.51344]]]], [71, -3.71427, [8, 2.98269, [74, -6.25103, -1.69301, [67, 2.38993, -1.28514, -0.98966]], [1, 3.89817, [79, -4.92919, -0.82248, -0.56437], [127, -0.39749, -0.40999, -0.08422]]], [8, 6.33655, [0, 5.05625, [35, 0.31493, -0.37468, 0.1635], [19, 0.06856, 0.41227, 1.1279]], [35, 0.81213, [25, -0.06067, 0.21575, 0.91746], [41, 4.0, 1.36455, 2.30302]]]], [79, -3.56568, [113, 0.15301, [120, -5.70917, [4, 1.68168, -1.70928, -1.35946], [98, 0.65569, -1.09798, -0.82615]], [74, -4.39438, [0, 4.30407, -0.67143, -0.314], [126, 0.29324, -0.24756, 0.14325]]], [8, 6.16759, [25, -0.0136, [67, 4.27978, -0.55758, 0.11807], [74, -2.50682, 0.17757, 0.77506]], [36, 0.27273, [28, 0.34946, 1.1265, 1.78263], [102, 1.24941, 0.73279, 0.12664]]]], [0, 4.44265, [8, 2.98269, [78, -6.23615, -1.47324, [107, 0.09183, -1.19394, -0.93005]], [74, -4.39438, [79, -5.38568, -0.78645, -0.53447], [63, 4.72739, -0.10554, -0.4352]]], [72, -2.27191, [79, -3.37876, [47, -3.59964, -0.2217, 0.02386], [101, 0.04169, 0.38031, -0.26715]], [38, 1.03592, [74, -0.3895, 0.82129, 1.39825], [7, 7.63784, -0.25623, 0.36756]]]], [8, 4.48864, [1, 3.02042, [107, 0.05882, [4, 1.68168, -1.49776, -1.2215], [73, -5.6282, -1.0421, -0.81185]], [74, -4.39438, [79, -5.38568, -0.73183, -0.49421], [63, 4.72739, -0.08328, -0.43388]]], [118, -1.58916, [76, -3.66123, [34, 3.0, 0.24628, -0.20487], [79, -2.81026, 0.14028, 0.46424]], [38, 1.03592, [116, 0.42017, 0.76512, 1.29737], [67, 4.4229, -0.51726, 0.26424]]]], [1, 4.46662, [74, -5.29145, [72, -6.28254, [15, -0.03884, -0.99468, -1.33263], [67, 2.38993, -0.98189, -0.74648]], [74, -4.39438, [20, -0.0097, -0.44657, -0.62893], [63, 4.72739, -0.0717, -0.41659]]], [118, -1.58916, [79, -3.37876, [47, -3.59964, -0.20337, 0.04442], [101, 0.04169, 0.43768, -0.1099]], [38, 1.03592, [31, 1.84301, 0.90375, 1.68329], [67, 4.4229, -0.4915, 0.24599]]]], [8, 4.20119, [73, -5.37079, [72, -6.28254, [15, -0.03884, -0.92885, -1.2405], [67, 2.38993, -0.92513, -0.69738]], [73, -4.67178, [57, -0.01004, -0.46558, -0.65509], [60, 0.05061, -0.32356, 0.10544]]], [72, -2.27191, [76, -3.66123, [39, 0.46154, -0.20598, 0.18007], [67, 4.27978, -0.08994, 0.23465]], [38, 1.03592, [79, 0.54226, 0.63754, 1.1544], [67, 4.27978, -0.62242, 0.16308]]]], [1, 4.46662, [74, -5.0338, [120, -5.70917, [8, 1.62541, -1.21777, -0.95034], [118, -5.69576, -0.76873, -0.59688]], [60, 0.06378, [8, 3.74393, -0.46007, -0.22247], 0.27768]], [8, 6.48419, [47, 6.42308, [35, 0.513, -0.06107, 0.28415], [56, 0.27288, 0.61981, 1.32002]], [47, 6.42308, [38, 0.40362, 0.81998, 0.29271], [55, 0.11905, 1.02103, 1.69428]]]], [79, -3.56568, [1, 3.02042, [118, -6.30667, [107, 0.027, -1.14664, -0.92292], [120, -5.70917, -0.83213, -0.63425]], [74, -4.39438, [79, -5.38568, -0.55279, -0.3598], [100, 0.00643, -0.07671, -0.32823]]], [8, 5.62632, [25, -0.03393, [120, -2.92876, -0.5889, -0.08748], [116, 0.3202, -0.00198, 0.41296]], [36, 0.43374, [72, 0.94268, 0.65152, 1.18165], [69, 4.85398, -0.10498, 0.30771]]]], [8, 4.48864, [113, 0.15301, [107, 0.09183, [4, 1.68168, -1.05962, -0.82349], [24, -0.00131, -0.51364, -0.70266]], [75, -4.55761, [15, -0.11165, -0.63339, -0.37557], [128, -0.06697, 0.0621, -0.24989]]], [118, -1.58916, [29, 0.95205, [79, -2.81026, 0.02803, 0.37913], [11, 8.85588, -0.6288, -0.12103]], [38, 1.03592, [116, 0.42017, 0.50363, 0.97079], [7, 7.63784, -0.18671, 0.3013]]]], [79, -3.56568, [1, 3.02042, [118, -6.30667, [61, 0.0245, -0.94558, -0.68511], [120, -5.70917, -0.7209, -0.54982]], [1, 3.89817, [79, -5.38568, -0.51433, -0.33003], [68, 0.83493, -0.25458, -0.04745]]], [8, 6.48419, [25, -0.0136, [67, 4.27978, -0.4355, 0.05692], [74, -2.07962, 0.1416, 0.53402]], [47, 6.42308, [67, 5.70044, 0.01804, 0.64047], [83, 1.96235, 0.85284, 1.46697]]]], [8, 4.20119, [73, -5.6282, [4, 1.68168, -0.92617, [100, 0.00381, -0.61412, -0.79117]], [73, -4.67178, [106, 0.45505, -0.37065, -0.5219], [100, -0.00734, 0.01933, -0.27995]]], [8, 5.62632, [36, 0.54452, [53, 0.5312, -0.04181, 0.31571], [29, 0.95205, -0.1282, -0.44335]], [35, 0.49251, [11, 9.63557, -0.03147, 0.2699], [79, -1.64336, 0.31236, 0.74049]]]], [79, -3.37876, [8, 3.24824, [107, 0.09183, [4, 1.68168, -0.86265, -0.66555], [24, -0.01097, -0.37305, -0.51653]], [79, -4.72065, [15, -0.09305, -0.43852, -0.24959], [30, 0.0, -0.04836, -0.2752]]], [8, 6.48419, [25, -0.03393, [120, -2.80104, -0.47453, 0.01129], [116, 0.3202, 0.08907, 0.42777]], [47, 6.42308, [67, 5.70044, 0.00098, 0.56064], [55, 0.11905, 0.73038, 1.31594]]]], [1, 4.46662, [73, -5.37079, [72, -6.28254, [15, -0.03884, -0.53199, -0.77316], [115, 0.18764, -0.44269, -0.60572]], [55, 0.11905, [63, 4.72739, -0.15486, -0.32125], 0.19822]], [47, 6.42308, [8, 6.48419, [102, 1.24941, 0.15295, -0.2235], [61, -0.01147, 0.23143, 0.58477]], [77, 2.15134, [71, 0.45994, 0.3706, 0.74604], 1.34002]]], [79, -3.37876, [113, 0.15301, [107, 0.05882, [4, 1.68168, -0.75855, -0.59999], [100, -0.00146, -0.39321, -0.55402]], [73, -4.67178, [116, 0.04522, -0.4692, -0.26838], [55, -0.16461, 0.30937, -0.12717]]], [63, 4.31749, [74, -1.64195, [46, 0.34045, 0.37828, 0.0302], [48, 0.24141, 0.58954, 0.09877]], [67, 4.27978, [30, 0.24907, -0.04395, -0.42401], [53, 0.30338, -0.10292, 0.18123]]]], [76, -3.48215, [74, -5.0338, [73, -5.898, [82, -0.29791, -0.7022, -0.53647], [100, -0.00146, -0.31086, -0.49036]], [1, 5.33513, [100, 0.00643, -0.11452, -0.28134], [39, 0.30769, -0.10191, 0.38097]]], [8, 5.62632, [54, 0.68035, [26, -0.00988, -0.32463, 0.01966], [63, 4.72739, 0.33419, -0.18539]], [35, 0.49251, [8, 6.93688, 0.0089, 0.35555], [37, 1.55556, 0.368, 0.72079]]]], [79, -3.18617, [8, 3.24824, [120, -5.70917, [75, -6.72859, -0.66924, -0.50116], [98, 0.65569, -0.40042, -0.26943]], [63, 0.69315, 0.20169, [79, -4.92919, -0.29527, -0.10293]]], [25, -0.03393, [3, 6.11506, [3, 5.28574, -0.51065, -0.20394], [125, -0.4485, -0.05183, 0.33082]], [116, 0.42017, [6, 6.52466, -0.18728, 0.25054], [87, 0.02608, 0.36592, 0.9084]]]], [2, 4.1795, [73, -5.6282, [107, 0.027, [53, 0.58479, -0.67075, -0.47516], [25, -0.0044, -0.56488, -0.40159]], [21, 0.06098, [106, 0.41657, -0.15499, -0.30677], -0.00014]], [76, -2.13107, [68, 0.93104, [11, 8.85588, -0.20726, 0.04227], [93, 0.32258, 0.06726, 0.51111]], [25, -0.0136, [120, -2.15871, -0.18403, 0.21122], [103, 0.19662, 0.35374, 0.89741]]]], [107, 0.5304, [117, -4.95399, [73, -5.898, [104, -2.71199, -0.51782, -0.33323], [100, -0.00146, -0.23981, -0.41002]], [59, 0.15764, [100, 0.00643, -0.01798, -0.20086], 0.3748]], [47, 6.42308, [102, 1.24941, [73, -2.63065, 0.01578, 0.35241], [67, 6.23306, -0.16612, 0.28297]], [77, 2.15134, [54, 0.28354, 0.12142, 0.52569], 1.0671]]], [8, 4.87262, [74, -4.81853, [73, -5.898, [82, -0.29791, -0.54204, -0.39931], [106, 0.45505, -0.21487, -0.38188]], [56, 0.20759, [100, 0.00381, -0.02523, -0.20341], 0.35023]], [35, 0.37275, [11, 8.85588, [126, 0.04126, -0.32785, -0.10312], [38, 1.42285, 0.1211, -0.11622]], [73, -1.48993, [46, 0.34045, 0.24548, 0.006], [89, 0.00307, 0.29803, 0.63193]]]], [107, 0.59312, [110, 0.24887, [120, -5.70917, [62, 2.4, -0.46624, -0.32724], [11, 5.82895, -0.03504, -0.25453]], [91, 0.09158, [108, 0.28027, -0.23604, -0.07612], [109, 0.68778, -0.03397, 0.29524]]], [47, 6.42308, [102, 1.24941, [23, -0.00874, 0.07845, 0.37119], [4, 5.82973, -0.47357, 0.03971]], [77, 2.15134, [54, 0.28354, 0.10574, 0.49117], 0.94519]]], [76, -3.48215, [118, -4.94054, [118, -6.30667, [61, 0.0245, -0.46581, -0.24513], [100, -0.00146, -0.21898, -0.34548]], [16, -0.02116, [28, -0.19635, -0.11445, 0.0901], [20, 0.03141, -0.14081, -0.36649]]], [8, 6.6978, [116, 0.29718, [24, 0.02395, 0.08426, -0.13148], [96, -2.89262, 0.12942, 0.50551]], [47, 4.21797, [115, 0.14948, 0.17454, 0.45919], 0.76064]]], [8, 5.12736, [8, 3.74393, [73, -5.898, [82, -0.29791, -0.4503, -0.32044], [114, 0.65315, -0.17091, -0.31803]], [109, 0.65296, [32, 0.17047, -0.05953, -0.24333], [19, -0.01577, -0.10742, 0.21016]]], [35, 0.58824, [6, 9.12197, [102, 2.14014, -0.00365, -0.34518], [36, 0.62725, 0.41957, 0.08743]], [115, 0.16775, [38, 0.1558, -0.05822, 0.18945], [87, 0.00424, 0.23998, 0.61002]]]], [2, 4.1795, [6, 4.81218, [108, 0.84531, [96, -3.14177, -0.44448, -0.29041], -0.20985], [21, 0.06098, [100, 0.00381, -0.14009, -0.25437], 0.04804]], [8, 6.48419, [87, -0.00206, [102, 2.14014, 0.00276, -0.46756], [29, -0.04329, -0.06407, 0.2889]], [61, -0.01147, [6, 8.19781, -0.17044, 0.21475], [35, 0.97452, 0.30436, 0.69214]]]], [107, 0.59312, [104, -1.46437, [73, -5.898, [82, -0.29791, -0.3976, -0.27708], [114, 0.62407, -0.1505, -0.30416]], [91, 0.09158, [39, 0.15385, 0.18241, -0.12458], [63, 4.72739, 0.15586, -0.17705]]], [115, 0.16775, [1, 6.78056, [13, 0.99965, 0.07059, -0.1222], [38, 0.14874, -0.00256, 0.35017]], [25, -0.03393, [4, 5.82973, -0.29626, 0.05365], [87, 0.02608, 0.26275, 0.65455]]]], [107, 0.59312, [104, -1.46437, [73, -5.6282, [4, 1.68168, -0.37152, -0.25096], [38, 0.14874, -0.00928, -0.17653]], [53, 0.50426, [121, 0.07071, -0.096, -0.49806], [45, 0.13677, -0.02427, 0.32444]]], [87, -0.08442, [32, 0.13779, [6, 9.12197, 0.10746, 0.44537], [20, 0.16549, -0.03055, -0.346]], [112, 0.21761, [7, 7.17242, -0.08257, 0.23579], [25, -0.0136, 0.0604, 0.38473]]]], [76, -3.48215, [79, -5.38568, [82, -0.29791, [62, 0.6, -0.41678, -0.21934], [100, 0.00381, -0.16091, -0.31736]], [51, 13.0, [20, 0.03805, -0.11063, -0.41968], [45, 0.19484, -0.0553, 0.37885]]], [63, 4.72739, [109, 0.18385, [11, 9.09549, -0.126, 0.18759], [87, 0.00424, 0.11136, 0.34361]], [6, 8.19781, [9, 0.96667, -0.0913, -0.31727], 0.04898]]], [107, 0.59312, [4, 3.9306, [6, 4.81218, [108, 0.84531, -0.29322, -0.14202], [24, 0.0, -0.08769, -0.19691]], [89, -0.00022, [121, 0.01653, -0.07239, -0.36719], [106, 0.18574, -0.21056, 0.1885]]], [115, 0.16775, [1, 6.78056, [13, 0.99965, 0.05059, -0.12252], [38, 0.14874, -0.02159, 0.30381]], [26, -0.02153, [118, 0.40388, -0.13386, 0.31821], [90, -0.00782, 0.10901, 0.41436]]]], [116, 0.3202, [69, 3.82864, [6, 4.81218, [31, 0.12984, -0.28552, -0.16499], [26, -0.00587, -0.25933, -0.10754]], [68, 0.83493, [11, 8.30946, -0.21505, -0.05587], [100, 0.01721, 0.11057, -0.0791]]], [96, -2.89262, [32, 0.65325, [47, 6.42308, 0.02921, 0.29163], 0.55023], [111, 0.27966, 1.1416, [118, 0.98123, 0.12081, 0.68496]]]], [107, 0.59312, [116, 0.05903, [82, -0.26523, [31, -0.27193, -0.19421, -0.27799], [10, 0.86324, 0.03869, -0.17657]], [63, 4.72739, [68, 0.83493, -0.13927, 0.06211], [30, -0.20565, -0.02212, -0.19879]]], [8, 6.6978, [25, -0.00674, [87, 0.1854, -0.11092, 0.19039], [115, 0.16775, 0.02728, 0.243]], [10, 1.05871, [91, 0.07466, -0.01694, 0.26461], [96, -3.14177, 0.26708, 0.70207]]]], [107, 0.59312, [4, 3.9306, [4, 2.65423, [15, -0.03884, -0.06005, -0.21735], [24, -0.00131, -0.0599, -0.1583]], [53, 0.58479, [32, 0.17047, -0.02523, -0.23266], [45, 0.09323, -0.0201, 0.29139]]], [87, 0.02608, [20, 0.16549, [79, -2.64524, -0.01596, 0.17315], [111, 0.87674, -0.25235, 0.10778]], [116, 0.34387, [38, 0.24795, -0.09958, 0.11471], [111, 0.40647, 0.84894, 0.3066]]]], [107, 0.59312, [4, 3.9306, [82, -0.28577, [46, 0.41851, -0.26185, -0.12473], [100, -0.00146, -0.0692, -0.15426]], [89, -0.00022, [119, 0.0, -0.02955, -0.18857], [46, 0.23438, 0.29154, -0.0311]]], [37, 1.0, 0.51053, [19, 0.03045, [69, 4.23411, -0.33247, 0.05515], [77, 1.07028, 0.12831, 0.39804]]]], [116, 0.3202, [69, 3.82864, [25, -0.0044, [30, -0.20565, -0.02333, -0.26263], [27, -0.00408, -0.03777, -0.14639]], [68, 0.83493, [11, 9.09549, -0.14922, 0.00749], [105, 0.84531, 0.06739, -0.20605]]], [96, -2.89262, [32, 0.65325, [41, 4.0, 0.03032, 0.40752], 0.47077], [111, 0.27966, 1.02087, [118, 0.98123, 0.07995, 0.56497]]]], [116, 0.3202, [116, 0.05903, [95, 13.1, [51, 4.0, 0.01574, -0.14838], [13, 0.32742, -0.18446, -0.36995]], [63, 4.72739, [100, 0.01721, 0.05592, -0.09087], [112, 0.65577, -0.0872, -0.29593]]], [96, -2.89262, [32, 0.65325, [32, 0.28812, 0.10564, -0.06998], 0.43955], [126, 0.10844, [27, -0.00031, 0.39549, 0.03792], 0.9843]]], [8, 5.76035, [63, 4.72739, [68, 0.83493, [63, 3.09104, -0.1799, -0.0548], [54, 0.61891, -0.05494, 0.13885]], [30, -0.20565, [114, 0.18574, 0.13474, -0.06131], [112, 0.65577, -0.13254, -0.2822]]], [17, 0.27449, [10, 0.99846, [33, 0.12817, 0.16868, -0.01894], [49, 0.04692, 0.10435, 0.36501]], [90, 0.0, -0.2854, -0.01443]]], [107, 0.59312, [76, -5.20327, [39, 0.30769, [13, 0.32742, -0.14562, -0.29779], [90, -0.00782, -0.15979, -0.05248]], [63, 4.72739, [46, 0.11535, 0.17588, -0.03458], [30, -0.16493, 0.00683, -0.15926]]], [8, 6.6978, [102, 2.14014, [68, 0.88371, -0.05238, 0.10754], -0.25694], [10, 1.05871, [91, 0.07466, -0.03743, 0.20314], [96, -3.14177, 0.21815, 0.58435]]]], [8, 5.76035, [63, 4.72739, [68, 0.83493, [63, 3.09104, -0.16254, -0.04687], [87, -0.14545, -0.11539, 0.09336]], [30, -0.20565, [114, 0.18574, 0.13256, -0.05309], [112, 0.65577, -0.11484, -0.25719]]], [17, 0.27449, [60, 0.13749, [62, 11.8, 0.08417, 0.37792], 0.4583], [90, 0.0, -0.26249, -0.02218]]], [116, 0.3202, [116, 0.05903, [95, 13.1, [32, 0.09375, 0.01983, -0.1222], [13, 0.32742, -0.15028, -0.33013]], [100, 0.01217, [31, -0.10139, -0.03735, 0.09135], [19, 0.03713, -0.20033, 0.02516]]], [32, 0.65325, [90, 0.01025, [33, 0.16288, 0.07724, -0.08491], [38, 0.16166, -0.22891, 0.29193]], 0.55163]], [8, 6.48419, [4, 3.9306, [48, 0.12121, [100, 0.00381, 0.10197, -0.09419], [75, -6.72859, -0.22853, -0.09438]], [87, -0.14545, [105, 0.93987, -0.06496, -0.4195], [46, 0.26772, 0.15002, -0.01341]]], [115, 0.13284, [38, 0.1558, -0.11421, [45, 0.1201, 0.00806, 0.30998]], [70, 1.0, 0.61255, [38, 0.1558, -0.15668, 0.26898]]]], [8, 5.76035, [63, 4.72739, [68, 0.83493, [68, 0.43765, -0.03697, -0.147], [51, 13.0, -0.05114, 0.12434]], [30, -0.20565, [2, 4.46591, -0.04102, 0.13896], [112, 0.65577, -0.10071, -0.23484]]], [17, 0.27449, [76, -2.13107, [57, -0.25215, 0.18483, -0.04302], [115, 0.7744, 0.14646, 0.48582]], [105, 0.97106, -0.02808, -0.25277]]], [107, 0.59312, [93, 0.32258, [56, 0.27288, [100, 0.00643, -0.03833, -0.12691], 0.21267], [46, 0.37407, [67, 3.62554, -0.05928, 0.46653], [38, 0.23765, -0.22125, 0.01787]]], [26, -0.02153, [94, 0.04932, [11, 9.09549, -0.28333, 0.00849], [128, -0.2414, -0.09226, 0.28843]], [115, 0.16775, [68, 1.00842, -0.02861, 0.15822], [78, -1.42197, 0.10765, 0.37448]]]], [116, 0.3202, [116, 0.05903, [13, 0.32742, [24, -0.00656, -0.00974, -0.12605], [95, 13.1, -0.12584, -0.29868]], [100, 0.01721, [13, 0.1747, -0.0719, 0.05587], [19, 0.03713, -0.2172, 0.02558]]], [45, 0.65325, [87, 0.02608, [33, 0.16288, 0.0607, -0.08278], [106, 0.87674, 0.07231, 0.46385]], 0.49127]], [8, 6.6978, [87, -0.14545, [105, 0.93987, [83, -0.16963, 0.00381, -0.11485], -0.37957], [116, 0.09895, [15, -0.09305, -0.25023, -0.0651], [126, 0.53715, 0.03133, 0.5284]]], [28, 0.13311, [102, 1.08525, [115, 0.13284, 0.02709, 0.33011], -0.14084], [96, -3.14177, 0.12587, 0.48626]]], [78, -1.59263, [90, -0.00782, [9, 1.19512, [55, -0.16461, 0.16211, -0.07126], [20, 0.03805, -0.15941, -0.36998]], [49, 0.07633, [6, 6.23367, -0.0817, 0.0225], [27, 0.0, 0.25744, -0.0208]]], [19, -0.0215, [8, 6.93688, [11, 9.34235, -0.2164, 0.01419], 0.18741], [61, -0.01147, [27, -0.00114, 0.27537, -0.09346], [39, 0.30769, 0.56972, 0.16621]]]], [116, 0.3202, [27, -0.00408, [76, -4.04433, [112, 0.68845, -0.01331, -0.25433], [33, 0.11951, 0.27329, -0.03033]], [59, -0.16513, 0.23544, [46, 0.93357, -0.05523, -0.22393]]], [32, 0.65325, [96, -2.89262, [41, 4.0, -0.00108, 0.28894], [11, 7.60028, 0.57379, 0.07952]], 0.43456]], [8, 6.6978, [63, 4.8828, [68, 0.83493, [35, 0.49251, -0.03904, -0.16674], [100, 0.00643, 0.1248, -0.01611]], [15, 0.03547, [114, 0.18574, 0.06775, -0.06842], [45, 0.10113, -0.23271, -0.07367]]], [38, 0.1558, [46, 0.50424, 0.13727, -0.20657], [6, 8.7456, 0.43131, [33, 0.13792, 0.25042, 0.00909]]]], [107, 0.59312, [93, 0.32258, [25, -0.03393, -0.26162, [60, 0.07773, -0.04974, 0.18058]], [46, 0.37407, [67, 3.818, -0.02334, 0.46358], [120, -3.70231, 0.00778, -0.22422]]], [38, 1.42285, [48, 0.1436, [33, 0.46986, -0.0326, 0.25985], [68, 0.88371, -0.0243, 0.1706]], [1, 7.28057, [49, 0.04191, -0.28635, -0.05929], 0.10883]]], [80, 0.08584, [33, 0.09693, [68, 1.75729, 0.41999, 0.107], [39, 0.0, 0.30182, [47, 6.42308, -0.02353, 0.23718]]], [90, -0.00782, [9, 1.19512, [55, -0.16461, 0.14265, -0.06211], [20, 0.03805, -0.14469, -0.34277]], [49, 0.07633, [27, -0.00526, 0.05978, -0.04131], [27, 0.0, 0.23325, -0.01722]]]], [116, 0.3202, [100, 0.00643, [47, -1.14905, [11, 9.9054, -0.05799, 0.2199], [67, 3.62554, -0.03848, 0.15859]], [69, 5.80701, [19, 0.04617, -0.15069, -0.0098], [112, 0.71973, 0.34569, -0.02898]]], [96, -2.89262, [49, 0.03148, -0.23747, [49, 0.05749, 0.12309, -0.01591]], [111, 0.27966, 0.76495, [21, 0.15336, -0.01043, 0.36796]]]], [67, 4.70889, [25, 0.01171, [48, 0.21954, [103, 0.19662, -0.02036, 0.27195], [69, 3.97029, -0.21208, -0.04293]], -0.29528], [68, 0.93104, [76, -2.13107, [37, 1.37751, -0.20041, -0.01289], [16, -0.02116, 0.00794, 0.21732]], [89, 0.02582, [102, 1.24941, 0.09143, -0.08419], [53, 0.64744, 0.10793, 0.47093]]]], [8, 6.93688, [32, 0.65325, [37, 1.20979, [118, -3.79018, -0.02021, -0.21441], [63, 1.38629, 0.22091, -0.00888]], [62, 1.1, -0.05, 0.48888]], [38, 0.13972, -0.04863, [109, 0.21569, 0.03597, [10, 0.89255, 0.07497, 0.34573]]]], [63, 4.72739, [116, 0.09895, [36, 0.125, -0.26273, [16, 0.04212, -0.08705, 0.13288]], [46, 0.14558, [87, 0.00424, 0.05024, 0.44605], [10, 0.99846, -0.04334, 0.06688]]], [30, -0.20565, [19, -0.0215, [97, 7.98869, 0.17027, -0.05241], [54, 0.51117, 0.08763, -0.13394]], [96, -3.25613, [25, -0.00293, -0.19388, -0.08929], [81, -0.17576, 0.00191, -0.12662]]]], [87, -0.14545, [39, 0.61538, [0, 6.78925, [70, 0.87355, -0.01406, -0.1049], 0.15228], -0.32369], [116, 0.3202, [27, -0.00274, [33, 0.11322, 0.09613, -0.07195], [105, 0.78239, -0.02839, -0.20913]], [39, 0.0, 0.50907, [106, 0.87674, 0.01516, 0.17713]]]], [76, -5.20327, [113, 0.27835, [27, -0.00941, [62, 0.6, 0.11897, -0.07955], [48, 0.12121, 0.0481, -0.09378]], [95, 13.1, -0.10542, -0.27749]], [87, -0.14545, [39, 0.61538, [0, 6.78925, -0.04236, 0.14196], -0.30193], [27, -0.00653, [41, 3.0, 0.0773, 0.38835], [37, 1.0, 0.28479, -0.00105]]]], [63, 4.8828, [68, 0.83493, [29, -0.21721, [11, 8.1019, -0.0999, 0.0135], [21, -0.01086, -0.23658, -0.0395]], [87, -0.14545, [21, 0.08089, -0.01895, -0.31199], [54, 0.61891, 0.0028, 0.13371]]], [15, 0.03547, [114, 0.18574, [58, -0.08045, -0.05467, 0.17526], [112, 0.65577, -0.03429, -0.20286]], [45, 0.10113, [11, 9.19192, -0.12379, -0.31419], [51, 10.4, -0.15769, 0.02209]]]], [67, 4.70889, [25, 0.01171, [48, 0.21954, [103, 0.19662, -0.01479, 0.23665], [128, 0.08188, -0.06387, -0.26209]], -0.2638], [68, 0.93104, [37, 1.35656, [127, -0.13582, -0.19124, 0.10148], [63, 3.09104, -0.03693, 0.07092]], [87, 0.1854, [105, 0.84531, 0.08206, -0.06686], [128, 0.21369, 0.12036, 0.53584]]]], [6, 9.12197, [87, 0.00424, [25, 0.01171, [59, -0.16513, 0.16314, -0.028], [55, -0.01253, -0.33427, -0.11745]], [46, 0.23438, [67, 3.62554, -0.01175, 0.26588], [56, 0.27288, -0.06472, 0.21929]]], [35, 0.37275, [18, -0.06648, 0.0797, -0.05283], [48, 0.16508, 0.09417, 0.31584]]], [8, 6.93688, [102, 2.14014, [21, 0.15336, [45, 0.65325, -0.01555, 0.17544], [54, 0.61891, -0.04765, 0.44327]], [62, 0.6, -0.45144, 0.00807]], [38, 0.14874, -0.05515, [9, 0.94215, [104, 3.09889, 0.13461, 0.02596], [125, 0.10042, 0.38673, 0.10148]]]], [6, 6.35871, [100, -0.02437, [62, 1.7, [122, -3.07838, -0.09926, 0.07648], 0.2881], [108, 0.97106, [82, -0.15665, -0.04648, -0.16497], 0.15454]], [48, 0.24141, [29, -0.04329, [37, 1.20979, -0.19371, 0.00537], [106, 0.2703, 0.4312, 0.05987]], [120, -2.92876, [56, 0.08261, -0.06028, -0.33947], [87, 0.1854, -0.05531, 0.16311]]]], [109, 0.18385, [111, 0.34298, [25, -0.00045, [10, 0.92999, -0.0973, 0.12742], [72, -1.80564, -0.16669, -0.42279]], [95, 12.8, [25, 0.00196, -0.02785, -0.25249], [30, 0.20048, 0.08882, -0.07461]]], [32, 0.65325, [63, 4.72739, [38, 0.12674, -0.10666, 0.04044], [15, 0.03547, -0.02016, -0.12167]], [106, 0.52297, 0.43316, -0.03856]]], [6, 9.12197, [87, -0.14545, [39, 0.61538, [46, 0.09046, -0.10837, -0.01628], -0.26836], [49, 0.07633, [27, -0.00653, 0.05982, -0.02973], [63, 1.38629, 0.36075, 0.04571]]], [35, 0.37275, [18, -0.06648, 0.07246, -0.05132], [94, 0.04575, 0.30078, [48, 0.16133, 0.00539, 0.17615]]]], [76, -5.20327, [13, 0.32742, [15, -0.03884, [70, 0.71316, -0.04518, 0.11429], [25, -0.00293, -0.13439, -0.01533]], [39, 0.30769, [115, 0.16775, -0.12532, -0.30064], [18, -0.01314, 0.01989, -0.11967]]], [27, 0.00646, [48, 0.16133, [109, 0.46572, -0.07488, 0.04944], [26, -0.00988, -0.07098, 0.12656]], [72, 0.94268, [128, 0.08188, -0.00335, -0.09816], 0.15866]]], [8, 6.93688, [102, 2.14014, [21, 0.15336, [15, 0.13989, 0.00092, -0.11456], [54, 0.61891, -0.04175, 0.40413]], [62, 0.6, -0.40891, 0.00953]], [32, 0.45764, [6, 8.7456, 0.29403, [11, 9.19192, -0.06057, 0.15689]], -0.10423]], [6, 6.35871, [100, -0.02437, [111, 0.05975, 0.286, [39, 0.375, -0.11781, 0.12532]], [108, 0.97106, [67, 3.62554, -0.04004, -0.15747], 0.13889]], [68, 0.88371, [37, 1.35656, [35, 0.56626, -0.05576, -0.19461], [76, -5.20327, -0.11841, 0.00421]], [68, 1.30373, [37, 1.22915, -0.04581, 0.17759], [46, 0.82186, -0.04198, 0.10149]]]], [45, 0.65325, [37, 1.22915, [118, -3.79018, [107, 0.4677, -0.02921, 0.27005], [104, 0.19423, -0.34011, -0.08537]], [63, 1.38629, [90, 0.0, -0.00673, 0.63489], [122, -2.3925, -0.11568, 0.01089]]], [53, 0.62701, -0.04892, 0.44781]], [109, 0.18385, [111, 0.34298, [25, -0.00045, [53, 0.20243, -0.10013, 0.10857], [72, -1.80564, -0.1497, -0.38188]], [25, 0.00196, [38, 1.42285, 0.05594, -0.13907], [95, 13.0, -0.20209, 0.00995]]], [32, 0.65325, [25, -0.00929, [69, 3.97029, -0.18275, -0.0086], [17, 0.21434, 0.00968, 0.2906]], [106, 0.52297, 0.39554, -0.038]]], [87, -0.14545, [39, 0.61538, [0, 6.78925, [19, 0.06856, -0.02917, -0.20557], 0.11747], -0.24019], [47, -1.14905, [7, 7.0111, [63, 3.09104, -0.12076, 0.00061], [28, -0.26455, -0.00389, 0.14344]], [56, -0.08856, 0.42238, [69, 3.97029, -0.02593, 0.06574]]]], [51, 7.2, [111, 0.31155, [25, -0.00045, [53, 0.20243, -0.09156, 0.09361], [95, 13.0, -0.11117, -0.30167]], [125, 0.34211, [95, 13.0, -0.02304, 0.07349], [51, 4.5, 0.00674, -0.21607]]], [126, 0.53715, [13, 0.06157, [38, 0.22654, -0.03852, -0.25013], [47, -1.14905, -0.02848, 0.03747]], [53, 0.60582, 0.00421, 0.40633]]], [69, 5.80701, [89, -0.00022, [121, 0.01653, [59, -0.16513, 0.16161, -0.0341], [62, 0.0, -0.42199, 0.0425]], [27, -0.00031, [114, 0.46436, 0.0174, 0.19865], [46, 0.00319, 0.25715, -0.04319]]], [68, 1.05163, [6, 7.20266, 0.19242, [38, 0.1558, -0.15298, 0.01895]], [112, 0.68845, [112, 0.5, 0.1135, 0.52081], [6, 9.12197, -0.07202, 0.17471]]]], [6, 6.35871, [100, -0.02437, [108, 0.34298, -0.05266, 0.19149], [63, 3.29584, [115, 0.27861, -0.22167, -0.00579], [68, 1.88083, -0.04297, 0.06634]]], [63, 4.8828, [7, 4.90527, [125, -0.19332, 0.41327, 0.06475], [67, 4.70889, -0.08451, 0.02429]], [30, -0.16493, [54, 0.68035, 0.12926, -0.06485], [75, -0.14915, -0.16349, 0.01146]]]], [87, -0.14545, [39, 0.61538, [46, 0.09046, [106, 0.61404, -0.17918, -0.0312], [111, 0.87674, -0.02103, 0.1384]], -0.2196], [82, -0.29791, [38, 0.20517, [96, -3.14177, -0.25739, -0.09098], -0.01528], [46, 0.23438, [93, 0.32258, 0.02338, 0.21427], [19, 0.22506, -0.01486, 0.24155]]]], [25, 0.01171, [26, 0.02603, [27, 0.00646, [48, 0.16133, -0.01604, 0.05509], [21, 0.15336, -0.04911, 0.14473]], [94, 0.04509, 0.3089, 0.01729]], [87, -0.0274, -0.24309, 0.09621]], [9, 0.54089, [93, 0.32258, [69, 3.82864, -0.25226, [13, 0.53117, 0.00029, -0.1507]], 0.08499], [109, 0.18385, [11, 8.85588, [25, -0.00135, 0.01236, -0.12832], [62, -7.8, 0.11129, -0.09065]], [27, -0.01308, [68, 0.97481, -0.06533, 0.17127], [45, 0.65325, 0.00242, 0.17196]]]], [15, -0.09305, [9, 0.87071, [0, 4.69135, [116, 0.20024, -0.05922, -0.22627], [94, 0.04433, 0.27324, -0.01909]], -0.2455], [63, 4.8828, [46, 0.34045, [27, 0.00646, 0.11417, -0.02742], [38, 0.24795, -0.06621, 0.02378]], [104, -0.83971, [112, 0.65577, 0.00495, -0.18498], [33, 0.09404, -0.16925, -0.01593]]]], [80, 0.08584, [62, 14.2, [27, 0.01193, [98, 0.65569, -0.00703, 0.17292], [19, -0.0215, -0.18771, 0.00242]], 0.25092], [100, 0.00643, [14, -0.01143, [30, -0.03076, -0.00551, -0.28575], [63, 4.72739, 0.20248, -0.01499]], [19, 0.03045, [69, 5.97889, -0.08585, 0.13864], [113, 0.37184, -0.07422, 0.04503]]]], [25, 0.01171, [26, 0.02603, [13, 0.99919, [13, 0.9987, 0.00088, 0.2546], [49, 0.0524, 0.00779, -0.13577]], [94, 0.04509, 0.2895, 0.01843]], [87, -0.0274, -0.22469, 0.08615]], [49, 0.07633, [61, 0.01783, [106, 0.93987, [110, 0.78239, -0.00562, 0.07927], [30, 0.35667, -0.43075, -0.00617]], [2, 6.59167, [100, -0.08628, 0.09242, -0.15451], 0.17935]], [108, 0.81426, 0.30097, [118, 0.98123, [63, 1.09861, 0.26596, -0.01789], 0.20793]]], [38, 1.42285, [110, 0.78239, [29, 0.72166, [108, 0.97106, -0.00503, 0.16286], [125, 0.34211, -0.29004, -0.04423]], [96, -2.9728, [121, 0.07071, 0.07814, -0.12715], [69, 5.10595, 0.09441, 0.41196]]], [11, 9.63557, [33, 0.23052, [21, 0.01052, -0.16871, 0.01135], -0.24221], 0.03698]], [109, 0.18385, [25, -0.00083, [116, 0.09895, [110, 0.37467, 0.01866, -0.18995], [24, 0.16601, 0.1581, -0.11428]], [103, 0.13514, [111, 0.31155, -0.12474, -0.01091], -0.32489]], [9, 0.54089, [0, 4.55388, -0.20257, [46, 0.41851, 0.05777, -0.1443]], [27, -0.01308, [116, 0.25338, -0.01278, 0.18733], [32, 0.65325, 0.00241, 0.14559]]]], [15, -0.09305, [9, 0.87071, [114, 0.24771, [11, 8.85588, -0.10769, 0.02726], 0.18209], -0.23354], [27, -0.00526, [28, 0.43565, [33, 0.14898, 0.04899, -0.11045], 0.40607], [59, -0.16513, 0.17885, [46, 0.93357, -0.00128, -0.10055]]]], [25, 0.01171, [26, 0.02603, [26, 0.00718, [100, 0.00643, 0.03628, -0.01701], [124, 0.0, -0.02872, -0.28181]], [94, 0.04509, 0.26888, 0.01545]], [91, 0.0812, -0.2072, 0.07407]], [13, 0.06157, [38, 0.22654, [25, -0.00293, [101, -0.00518, -0.05867, -0.21936], [69, 2.83321, -0.03226, 0.11788]], -0.18211], [109, 0.18385, [25, -0.00083, [33, 0.08974, -0.08172, 0.06394], [119, 0.12265, -0.05789, -0.30931]], [25, -0.0136, [4, 5.69739, -0.20466, 0.00705], [17, 0.21434, 0.02023, 0.25763]]]], [92, 0.24658, [69, 5.97889, [76, -2.62006, [76, -3.48215, -0.04635, 0.08271], [125, -0.09913, 0.02041, -0.20053]], [27, -0.00802, -0.1089, [58, -0.03493, 0.00823, 0.14773]]], [13, 0.99919, [13, 0.9987, [82, -0.29791, -0.13549, 0.02442], [62, -0.6, -0.11699, 0.64126]], [114, 0.84531, [125, 0.29024, -0.06792, -0.38604], 0.22921]]], [102, 2.14014, [110, 0.78239, [29, 0.72166, [108, 0.97106, -0.00552, 0.14838], [116, 0.49477, -0.07835, -0.33994]], [0, 4.91723, 0.27311, [107, 0.65702, -0.20519, 0.05602]]], [53, 0.50426, -0.32878, [24, 0.0, 0.15947, -0.09444]]], [90, -0.01681, [32, 0.40143, [23, 0.03394, [116, 0.29718, -0.10499, 0.06239], -0.2306], 0.12674], [13, 0.99919, [13, 0.9987, [27, 0.00888, 0.02226, -0.04432], [53, 0.62701, -0.07093, 0.57712]], [49, 0.0524, [115, 0.16775, -0.04433, 0.26113], [1, 7.0009, -0.18336, 0.09061]]]], [10, 0.99846, [119, 0.12265, [110, 0.78239, [117, -1.71694, -0.00864, -0.25476], [31, 0.0, 0.22679, 0.02824]], -0.17857], [39, 0.30769, 0.24562, [28, 0.08551, [63, 4.72739, 0.14407, -0.12063], [127, 0.01758, -0.14505, 0.00982]]]], [40, 3.0, [56, 0.27288, [102, 2.14014, [25, 0.01171, 0.00408, -0.11464], -0.23993], [128, 0.11728, [105, 0.97106, 0.08128, -0.23069], [98, 0.65705, 0.05617, 0.42364]]], [62, 0.0, 0.05078, -0.25793]], [37, 1.22915, [49, 0.10372, [53, 0.58479, [59, 0.05618, -0.03843, -0.38409], [33, 0.30535, -0.04118, 0.26671]], -0.25421], [63, 1.38629, [112, 0.68845, 0.37869, -0.19037], [122, -2.3925, [112, 0.28027, -0.03694, -0.23478], [25, -0.03393, -0.05491, 0.01862]]]], [13, 0.06157, [38, 0.22654, [25, -0.00293, [101, -0.00518, -0.0528, -0.20288], [32, 0.09375, 0.13143, -0.01764]], -0.16894], [32, 0.13779, [37, 1.42164, [15, 0.03547, 0.02345, -0.139], [128, 0.21369, 0.0738, -0.10568]], [96, -2.89262, [109, 0.46572, -0.08814, 0.00463], [63, 1.38629, 0.26787, 0.00932]]]], [82, -0.28577, [115, 0.00428, 0.09154, [13, 0.32742, [19, -0.00421, 0.0112, -0.0943], [29, -0.25932, -0.07148, -0.22811]]], [100, 0.00643, [14, -0.01143, [30, -0.03076, 0.00582, -0.23898], [54, 1.35001, 0.03114, 0.2737]], [19, 0.03045, [116, 0.49477, -0.07749, 0.02246], [18, 0.03693, 0.15002, 0.01005]]]], [40, 3.0, [56, 0.27288, [39, 0.89306, [25, 0.01171, 0.00463, -0.11591], -0.19377], [128, 0.11728, [105, 0.97106, 0.07433, -0.21541], [98, 0.65705, 0.0512, 0.39099]]], [62, 0.0, 0.04717, -0.24382]], [6, 9.12197, [13, 0.99919, [13, 0.9987, [27, 0.00888, 0.00949, -0.04423], [62, 1.1, -0.09757, 0.44871]], [49, 0.0524, [26, -0.00833, 0.19856, -0.0373], [10, 0.99846, -0.25355, -0.03413]]], [9, 1.12, [31, -0.23334, [38, 0.29733, 0.17878, 0.02062], [20, 0.02401, -0.11661, 0.06102]], 0.19085]], [90, -0.01681, [32, 0.40143, [23, 0.03394, [116, 0.3202, -0.09068, 0.06753], -0.21074], 0.1105], [40, 3.0, [18, 0.22698, [122, 1.06926, 0.00779, -0.15382], [95, 12.9, 0.33899, -0.05165]], [62, 0.0, 0.03496, -0.22818]]], [13, 0.06157, [116, 0.20024, [25, -0.00293, [9, 0.85134, -0.01038, -0.17856], [32, 0.09223, 0.18461, -0.01828]], -0.17762], [109, 0.18385, [25, -0.00083, [48, 0.15765, -0.0519, 0.07642], [119, 0.12265, -0.05281, -0.27423]], [47, -1.14905, [127, -0.2657, 0.00288, -0.10458], [100, 0.00643, 0.10696, -0.00014]]]], [37, 1.30188, [116, 0.49477, [59, 0.09022, [59, -0.16513, 0.18567, -0.03074], -0.37829], [111, 0.27966, 0.31747, [38, 0.13972, -0.15296, 0.05998]]], [38, 0.17386, [97, 6.67296, [38, 0.16166, -0.1642, 0.06516], 0.30179], [72, 0.94268, [125, 0.29024, 0.01234, -0.06713], [48, 0.20142, 0.18738, -0.06741]]]], [10, 0.99846, [28, -0.02083, [35, 0.90217, [16, -0.07059, -0.03233, 0.04465], -0.19311], [94, 0.04463, [62, 4.6, -0.02658, 0.18982], [109, 0.8757, -0.10393, 0.06966]]], [39, 0.30769, 0.21373, [28, 0.08551, [127, 0.33647, 0.15297, -0.07454], [127, 0.01758, -0.12832, 0.00925]]]], [68, 0.83493, [39, 0.5, [13, 0.32742, [95, 12.8, -0.05888, 0.10542], [53, 0.56014, 0.00207, -0.09276]], -0.13771], [59, -0.16513, 0.20317, [90, -0.00782, [46, 0.77861, -0.01832, -0.19623], [27, -0.00526, 0.07778, -0.00072]]]], [6, 9.12197, [15, -0.09305, [45, 0.36659, [38, 0.19934, -0.34476, -0.03977], 0.12414], [125, -0.12071, [39, 0.53846, 0.00577, 0.28632], [25, -6e-05, 0.02412, -0.03673]]], [114, 0.31155, [19, -0.06806, 0.07721, -0.04987], [19, 0.01694, 0.03211, 0.23032]]], [38, 1.42285, [110, 0.78239, [29, 0.72166, [13, 0.99919, 0.00951, -0.06052], [125, 0.34211, -0.2414, -0.01291]], [96, -2.9728, [48, 0.13982, -0.08493, 0.07439], [69, 5.10595, 0.07788, 0.34278]]], [13, 0.36984, 0.05777, [120, -1.35904, [8, 5.90301, -0.06991, -0.19145], 0.01409]]], [82, -0.28577, [115, 0.00428, 0.07573, [33, 0.08974, [35, 0.56626, -0.06354, 0.09779], [111, 0.31155, -0.13235, -0.02411]]], [100, -0.00146, [32, 0.3692, [59, 0.02265, 0.00224, 0.26351], [49, 0.04954, -0.10571, 0.58933]], [69, 5.80701, [69, 5.3683, -0.01127, -0.11746], [109, 0.8107, 0.03002, 0.2726]]]], [37, 1.30188, [116, 0.49477, [100, 0.1057, [94, 0.04575, 0.02281, -0.05085], -0.34005], [111, 0.27966, 0.29435, [54, 1.60388, 0.05614, -0.1462]]], [126, 0.05872, [101, 0.00507, [25, -0.00184, -0.06989, -0.27484], [46, 0.82186, -0.02993, 0.05562]], [89, -0.00022, [111, 0.56294, -0.05176, 0.0445], [100, -0.03471, -0.02209, 0.22]]]], [40, 3.0, [56, 0.27288, [39, 0.89306, [26, -0.01369, -0.05576, 0.00728], -0.1549], [128, 0.11728, [105, 0.97106, 0.06449, -0.18889], [98, 0.65705, 0.04234, 0.34847]]], [62, 0.0, 0.03823, -0.21396]], [13, 0.06157, [49, 0.04191, [46, 0.30451, [68, 1.09738, 0.13015, -0.0066], -0.07765], [38, 0.22654, [25, -0.00235, -0.16364, 0.0115], -0.23387]], [27, -0.00274, [41, 3.0, [33, 0.10879, 0.05233, -0.03795], [128, 0.00548, 0.3775, 0.0399]], [39, 0.38462, [102, -0.24629, -0.01855, 0.07077], [67, 4.12537, -0.07425, -0.00305]]]], [6, 6.35871, [79, 0.54226, [21, 0.10037, [48, 0.12121, 0.04455, -0.02922], -0.28828], 0.14333], [63, 4.8828, [7, 4.90527, [46, 0.23438, 0.27001, 0.02439], [120, -3.38811, -0.11241, 0.01097]], [47, -1.82511, 0.08038, [7, 6.20758, -0.13574, 0.01948]]]], [37, 1.22915, [49, 0.10372, [53, 0.60582, [69, 4.23411, 0.03297, -0.12363], [33, 0.46986, 0.01652, 0.36465]], -0.24191], [63, 1.38629, [112, 0.68845, 0.33915, -0.18165], [48, 0.16133, [116, 0.6427, -0.03385, 0.17379], [32, 0.19358, 0.04335, -0.04133]]]], [116, 0.72362, [55, 0.28127, [106, 0.93987, [110, 0.78239, -0.00632, 0.05668], [22, 0.07711, -0.24037, 0.01441]], 0.21108], [32, 0.45764, 0.01021, -0.21708]], [40, 3.0, [56, 0.27288, [39, 0.76923, [25, 0.01171, 0.00411, -0.09869], -0.12453], [128, 0.11728, [105, 0.97106, 0.05863, -0.17633], [90, 0.00429, 0.04272, 0.32123]]], [62, 0.0, 0.03574, -0.20112]], [125, 0.66667, [10, 0.99846, [119, 0.12265, [110, 0.78239, -0.0124, 0.08802], -0.18255], [11, 6.43294, [115, 0.22721, 0.01167, -0.20671], [111, 0.18574, 0.24566, 0.02742]]], [111, 0.81426, [59, 0.15764, [17, 0.17382, -0.09384, -0.24293], 0.03222], 0.08991]], [125, -0.4485, [107, 0.5304, -0.17948, [107, 0.68819, 0.09903, [19, -0.02645, -0.18007, -0.00941]]], [128, -0.15545, [33, 0.23052, [58, 0.07812, -0.00267, 0.23524], 0.21915], [102, -1.64779, -0.18324, [17, -0.11035, -0.1052, 0.00322]]]], [6, 9.12197, [6, 8.587, [6, 8.31841, [51, 21.5, 0.00279, -0.04696], [70, 0.97625, 0.17153, 0.03183]], [63, 3.29584, [116, 0.36948, -0.04346, -0.23163], [57, -0.01004, -0.10021, 0.08478]]], [9, 1.12, [31, -0.23334, [56, -0.11185, 0.01152, 0.15074], [20, 0.02401, -0.1175, 0.05164]], 0.15751]], [54, 0.14676, [11, 8.85588, [26, -0.00988, 0.08122, [25, -0.00135, -0.01019, -0.11273]], [117, -3.24858, 0.15059, [95, 13.0, -0.07789, 0.08339]]], [87, 0.00424, [25, 0.01171, [26, -0.00587, -0.05331, 0.01049], -0.16098], [46, 0.26772, [2, 4.1795, 0.01307, 0.20628], [21, 0.15336, -0.05619, 0.13281]]]], [125, 0.66667, [125, 0.51768, [48, 0.16133, [71, -3.52968, 0.01357, -0.04674], [47, 4.21797, 0.01204, 0.13911]], [45, 0.10895, -0.11372, 0.22506]], [111, 0.81426, [59, 0.15764, [56, 0.12672, -0.0801, -0.22236], 0.02578], 0.07789]], [69, 5.80701, [69, 5.3683, [98, 0.62585, [79, -2.99191, -0.0074, -0.11505], [8, 4.20119, -0.017, 0.04709]], [33, 0.30535, [98, 0.65569, 0.01573, -0.10806], -0.25106]], [33, 0.09693, [68, 0.83493, -0.09075, [87, -0.06856, 0.10299, 0.391]], [24, 0.29554, [125, 0.20247, 0.00057, -0.16392], 0.18679]]], [40, 3.0, [56, 0.27288, [102, 2.14014, [48, 0.16133, -0.01435, 0.01749], -0.14982], [128, 0.11728, [128, 0.0526, 0.05639, -0.17577], [116, 0.6427, 0.30936, 0.04052]]], [62, 0.0, 0.02928, -0.18681]], [125, -0.4485, [107, 0.5304, -0.16876, [107, 0.68819, 0.09112, [19, -0.02645, -0.16795, -0.01158]]], [128, -0.15545, [33, 0.23052, [33, 0.08461, 0.23262, -0.00397], 0.20457], [102, -1.64779, -0.16843, [17, -0.11035, -0.09635, 0.00309]]]], [116, 0.72362, [55, 0.28127, [106, 0.93987, [106, 0.84531, -0.00336, 0.06611], [22, 0.07711, -0.21883, 0.01318]], 0.18585], [0, 6.20859, -0.19191, 0.01093]], [68, 1.14298, [105, 0.84531, [110, 0.78239, [13, 0.99919, 0.0309, -0.06775], [115, 0.18764, -0.00963, 0.35291]], [55, 0.19641, [11, 7.48479, -0.34836, -0.03349], 0.05392]], [69, 5.80701, [106, 0.87674, [31, -0.39471, 0.11819, -0.04167], [98, 0.62585, -0.06681, 0.09004]], [113, 0.81311, 0.27859, [120, -1.35904, -0.1075, 0.15418]]]], [40, 3.0, [56, 0.20759, [39, 0.76923, [57, 0.25668, 0.00357, -0.1225], -0.1631], [112, 0.75113, 0.2641, [48, 0.13982, -0.22266, 0.04428]]], [48, 0.15441, 0.01613, -0.19472]], [116, 0.72362, [55, 0.28127, [108, 0.97106, [61, 0.05592, 0.00023, -0.13641], [48, 0.15165, -0.08509, 0.25949]], 0.16984], [45, 0.4142, 0.01135, -0.18752]], [13, 0.06157, [116, 0.20024, [25, -0.00293, [9, 0.85134, -0.00797, -0.15843], [69, 2.83321, -0.03097, 0.12889]], -0.15149], [109, 0.18385, [54, 0.20966, [49, 0.02763, -0.03695, 0.07311], -0.17398], [46, 0.14558, [106, 0.2703, 0.22559, 0.01299], [61, 0.07156, 0.00634, -0.15527]]]], [33, 0.08461, [35, 0.58824, 0.21212, [63, 3.68888, [125, 0.10042, -0.22543, -0.01859], [63, 4.5326, 0.20874, 0.00194]]], [32, 0.09375, [63, 3.46574, -0.20336, [61, -0.01761, 0.11882, -0.06574]], [13, 0.09323, [38, 0.22654, -0.0171, -0.14566], [33, 0.09971, 0.045, -0.00509]]]], [125, 0.66667, [35, 0.99832, [110, 0.97106, [117, -0.15498, -0.00309, 0.06567], -0.11844], [53, 0.40497, -0.08062, [97, 8.07489, 0.02799, 0.31546]]], [111, 0.81426, [57, 0.06035, 0.03737, [112, 0.90806, -0.19381, -0.02859]], 0.07412]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.11699, [101, -0.01795, -0.09614, 0.02395]], -0.18703], [100, 0.00381, [13, 0.99919, [81, -0.14636, 0.0179, 0.15092], [119, -0.03453, 0.00938, -0.25978]], [28, 0.13311, [28, 0.08551, -0.01619, -0.14883], [125, 0.29024, 0.06204, -0.03981]]]], [68, 1.14298, [68, 1.05163, [23, 0.16804, [22, 0.03308, -0.00332, 0.10563], [75, 3.30268, -0.27723, 0.04127]], [6, 6.04737, [70, 1.10619, 0.06071, -0.18356], [87, -0.06856, 0.00081, 0.37378]]], [69, 5.80701, [106, 0.87674, [91, 0.07466, 0.01551, -0.04916], [37, 1.55556, -0.10687, 0.07329]], [9, 0.96667, 0.25991, [26, -0.00372, -0.1044, 0.10437]]]], [108, 0.97106, [49, 0.10372, [49, 0.07633, [61, 0.01783, 0.00477, -0.08235], [24, 0.0, 0.11943, -0.02444]], [45, 0.1201, -0.06357, -0.21998]], [128, 0.02243, -0.06097, 0.23156]], [61, -0.0345, [26, 0.0, -0.1458, 0.04064], [125, -0.4485, [107, 0.5304, -0.16844, [110, 0.87674, 0.07347, -0.05664]], [125, -0.1444, [39, 0.53846, 0.01326, 0.25283], [108, 0.97106, -0.0089, 0.12392]]]], [33, 0.08461, [35, 0.58824, 0.19633, [108, 0.62472, [109, 0.34211, -0.06688, 0.15658], [0, 4.30407, -0.04599, -0.19281]]], [32, 0.09819, [58, 0.06267, [25, -6e-05, -0.06064, 0.03082], -0.20683], [25, -6e-05, [32, 0.09994, 0.24302, 0.01617], [128, 0.00548, 0.01263, -0.04997]]]], [26, 0.00718, [100, 0.01217, [77, -1.65552, [32, 0.09677, -0.03765, 0.03507], 0.19238], [54, 0.4114, [54, 0.20966, -0.01201, -0.12172], [61, 0.01235, 0.06499, -0.03879]]], [29, 0.08201, [60, -0.02829, [63, 1.38629, 0.21903, -0.02], [116, 0.23425, -0.03492, -0.19557]], 0.1399]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.10503, [58, -0.06457, 0.01361, -0.09709]], -0.17739], [90, -0.00782, [18, 0.06681, [1, 6.78056, -0.01579, 0.10102], [25, -6e-05, 0.03034, -0.29735]], [13, 0.99919, [13, 0.99761, 0.01367, 0.14946], [37, 1.22915, -0.17658, 0.02126]]]], [99, 0.35, [32, 0.65325, [38, 0.14874, [7, 4.90527, 0.07016, -0.16252], [126, 0.29324, 0.00983, 0.21286]], 0.14018], [128, 0.32743, [77, -0.63185, [118, -1.29985, -0.01014, -0.17581], [102, 1.24941, 0.17762, 0.01975]], -0.17549]], [125, -0.4485, [107, 0.5304, -0.14605, [107, 0.68819, 0.08413, [18, -0.02443, -0.15381, -0.01044]]], [110, 0.78239, [29, 0.72166, [15, -0.25177, 0.1726, -0.00196], [116, 0.49477, -0.00901, -0.28873]], [70, 1.06661, [7, 7.17242, 0.2555, 0.03701], [30, 0.35667, -0.10031, 0.0452]]]], [116, 0.72362, [115, 0.7744, [25, 0.01171, [108, 0.97106, 7e-05, 0.1183], [24, -0.03668, -0.20211, -0.01088]], 0.17908], [32, 0.45764, 0.00678, -0.18105]], [82, -0.29791, [94, 0.05024, [115, 0.00428, 0.09362, [101, -0.01795, -0.08706, 0.02634]], -0.16696], [126, 0.05872, [46, 0.82186, [41, 2.0, -0.00498, -0.0932], [125, 0.02621, 0.25656, 0.00222]], [126, 0.06719, [112, 0.43507, 0.23284, 0.02059], [112, 0.78239, 0.00498, -0.13266]]]], [54, 0.14676, [111, 0.34298, [72, -4.33821, [95, 13.1, 0.03996, -0.1325], [76, -2.13107, -0.26984, -0.0631]], [45, 0.19484, [95, 12.8, -0.07722, 0.0208], 0.14636]], [27, 0.00888, [26, -0.00988, [51, 13.0, -0.15766, 0.02118], [48, 0.16133, -0.00309, 0.0574]], [28, -0.14487, [56, -0.11185, -0.01945, 0.17293], [114, 0.40376, -0.20082, -0.02601]]]], [40, 3.0, [40, 2.0, [33, 0.08461, [36, 0.41176, 0.00727, 0.18269], [32, 0.09819, -0.03984, 0.00282]], [90, 0.0, -0.10325, 0.24871]], [48, 0.15441, 0.01887, -0.17474]], [13, 0.06157, [49, 0.04191, [111, 0.37467, 0.11994, [69, 3.09104, -0.08283, 0.08727]], [38, 0.22654, [25, -0.00235, -0.14089, 0.01739], -0.20138]], [13, 0.32742, [63, 4.72739, [5, 3.90933, -0.04171, 0.12962], [118, -3.97039, 0.02417, -0.08359]], [116, 0.05903, [37, 1.55556, -0.1274, -0.01795], [111, 0.02894, 0.14177, -0.0045]]]], [68, 0.74449, [30, -0.39949, [68, 0.43765, [106, 0.09194, -0.02134, 0.08367], [13, 0.99944, -0.06432, 0.04877]], [24, 0.00623, -0.18776, -0.0382]], [68, 1.14298, [126, 0.08894, [5, 3.90933, -0.00208, 0.18859], [87, 0.18649, 0.00306, -0.22404]], [69, 5.80701, [97, 8.88811, 0.0001, -0.05853], [113, 0.81311, 0.23789, -0.00168]]]], [10, 0.99846, [28, -0.02083, [38, 0.10363, 0.1845, [51, 21.5, 0.01152, -0.06533]], [94, 0.04463, [62, 4.6, -0.01588, 0.15636], [109, 0.8757, -0.08982, 0.06637]]], [68, 1.00842, [61, 0.02121, [46, 0.50424, 0.08085, -0.09083], 0.33625], [55, -0.01595, -0.20779, [27, -0.00526, 0.08115, -0.01138]]]], [68, 0.83493, [35, 0.49251, [13, 0.36984, [96, -3.44015, 0.12113, 0.0167], [51, 13.6, 0.02172, -0.06076]], [7, 4.12713, 0.0212, [39, 0.5, -0.05984, -0.20759]]], [59, -0.16513, 0.1656, [23, -0.08845, [111, 0.24887, -0.24266, 0.01903], [106, 0.2703, 0.06156, -0.00179]]]], [26, 0.00718, [116, 0.72362, [108, 0.97106, [68, 1.14298, 0.02351, -0.01118], [110, 0.34298, -0.03304, 0.2708]], [22, 0.14767, -0.15284, 0.01071]], [7, 7.0111, [0, 6.20859, [23, -0.00304, -0.06804, 0.04875], -0.29507], [98, 0.65, -0.02081, 0.19243]]], [110, 0.78239, [29, 0.72166, [23, 0.07941, [76, -0.86449, -0.00025, -0.17048], [116, 0.27403, -0.02346, 0.20354]], [116, 0.49477, [61, -0.00742, -0.19914, 0.08962], -0.25717]], [5, 4.52586, 0.2136, [3, 5.28574, -0.19447, [112, 0.71973, 0.15705, -0.00581]]]], [29, -0.04329, [11, 10.01593, [53, 0.60582, [116, 0.29718, -0.00989, 0.15837], [29, -0.06204, -0.03346, -0.27015]], 0.142], [106, 0.2703, [53, 0.62701, [116, 0.16572, 0.10432, -0.16651], 0.42134], [106, 0.35308, [6, 6.80821, -0.03936, -0.25733], [59, -0.00408, 0.12358, 0.00106]]]], [108, 0.65702, [116, 0.49477, [61, 0.01, [105, 0.84531, 0.00331, -0.07643], [62, 2.4, 0.00535, 0.32339]], [6, 7.68685, 0.34963, [115, 0.39309, -0.09005, 0.0917]]], [49, 0.07633, [5, 6.65523, [46, 0.34045, -0.13001, -0.01599], 0.10692], [108, 0.81426, 0.25225, [48, 0.13982, -0.05516, 0.03629]]]], [68, 0.83493, [35, 0.49251, [13, 0.36984, [96, -3.44015, 0.11292, 0.01469], [51, 13.6, 0.0198, -0.05681]], [102, -0.08244, [70, 0.61075, -0.01782, -0.14733], 0.02082]], [59, -0.16513, 0.15368, [23, -0.08845, [111, 0.24887, -0.22333, 0.01466], [92, 0.24658, -0.02229, 0.02022]]]], [33, 0.08461, [63, 3.68888, [17, -0.00422, 0.05206, -0.19251], [63, 4.5326, 0.30781, [98, 0.62585, -0.0763, 0.06902]]], [110, 0.78239, [94, 0.04575, [46, 0.23438, 0.05877, -0.02078], [18, -0.00699, 0.00683, -0.06288]], [5, 4.52586, 0.22331, [105, 0.84531, 0.08284, -0.03099]]]], [26, 0.00718, [116, 0.72362, [108, 0.97106, [125, -0.06667, 0.02525, -0.00829], [110, 0.34298, -0.03391, 0.25339]], [128, 0.11728, -0.13498, 0.03932]], [29, 0.08201, [60, -0.02829, [127, -0.39749, -0.02951, 0.1562], [127, -0.2657, 0.00527, -0.13366]], 0.13123]], [51, 7.2, [25, -0.00083, [35, 0.98873, [16, 0.03306, 0.03639, -0.09804], 0.14333], [112, 0.65577, [23, 0.02734, -0.04016, 0.12495], [46, 0.82186, -0.19124, -0.03942]]], [45, 0.10895, [53, 0.38305, [36, 0.15789, 0.3198, 0.03597], [35, 0.81213, -0.0071, -0.07949]], [109, 0.46572, [127, 0.2633, -0.16246, 0.04827], [115, 0.20815, 0.21596, 0.02524]]]], [40, 3.0, [83, 0.93751, [79, -0.66484, [77, -0.63185, -0.0017, 0.19119], [125, 0.20247, -0.05424, -0.2597]], [110, 0.87674, [11, 7.71735, 0.35268, 0.01306], [48, 0.13575, -0.11473, 0.03399]]], [62, 0.0, 0.02772, -0.15581]], [82, -0.29791, [70, 0.8407, [35, 0.54143, [91, 0.07466, 0.01629, -0.08985], 0.12887], [23, -0.0061, -0.1693, -0.043]], [100, -0.10883, [94, 0.04706, -0.01871, 0.13824], [13, 0.99919, [13, 0.9987, 0.00242, 0.16127], [76, -2.97274, -0.16163, -0.00965]]]], [126, 0.05872, [106, 0.84531, [41, 2.0, [112, 0.31129, -0.16155, 0.01911], [25, -6e-05, -0.03052, -0.2086]], [115, 0.51103, [87, -0.14545, -0.14063, 0.00915], [46, 0.82186, -0.00418, 0.19511]]], [126, 0.06719, [18, 0.02976, [26, 0.00434, -0.03011, 0.1325], [67, 3.818, -0.00366, 0.43477]], [10, 1.05871, [28, 0.16705, -0.00182, 0.11203], [13, 0.99761, -0.14724, 0.0497]]]], [51, 21.5, [27, -0.00526, [28, 0.43565, [11, 6.43294, -0.13345, 0.02866], 0.25768], [41, 3.0, [23, 0.16804, 0.00647, -0.11432], [36, 0.18787, -0.02799, -0.22268]]], [45, 0.52944, [3, 5.97177, [33, 0.14898, -0.04422, -0.29052], [27, -0.00031, -0.05463, 0.19579]], 0.19288]], [116, 0.72362, [55, 0.28127, [106, 0.93987, [106, 0.84531, -0.0027, 0.05983], [69, 3.82864, 0.0812, -0.12987]], 0.13341], [0, 6.20859, -0.1594, 0.01147]], [125, 0.66667, [125, 0.51768, [48, 0.16133, [71, -3.52968, 0.01465, -0.04193], [93, 0.32258, 0.00488, 0.08955]], [45, 0.10895, -0.08335, 0.19268]], [111, 0.81426, [6, 6.68586, 0.04479, [22, 0.19022, -0.06745, -0.22102]], 0.07681]], [40, 3.0, [40, 2.0, [33, 0.08461, [25, 0.00248, 0.00056, 0.14695], [32, 0.09819, -0.03498, 0.00253]], [114, 0.78239, 0.2496, -0.07367]], [48, 0.15441, 0.01593, -0.15598]], [18, -0.00699, [70, 0.938, [49, 0.03999, [115, 0.10231, 0.0111, 0.18905], [22, -0.00395, -0.01085, -0.12431]], [100, -0.00979, 0.32458, [53, 0.71351, -0.02259, 0.15455]]], [97, 4.5669, [68, 1.53462, [46, 0.23438, -0.20867, -0.06053], 0.05343], [61, 0.07156, [111, 0.56294, 0.02631, -0.03188], -0.16094]]], [126, 0.05872, [101, 0.00507, [32, 0.09375, 0.08601, [116, 0.18332, -0.09336, -0.2649]], [115, 0.27861, [115, 0.22721, -0.01335, -0.15904], [53, 0.75219, 0.04845, -0.04784]]], [126, 0.06719, [93, 0.32258, [76, -5.92424, -0.13152, 0.05066], 0.23625], [112, 0.78239, [60, 0.10336, -0.0036, 0.22816], -0.12151]]], [13, 0.06157, [25, -0.00293, [9, 0.85134, -0.00868, -0.1361], [32, 0.09375, 0.10472, [128, -0.08351, -0.15817, 0.01198]]], [46, 0.41851, [93, 0.32258, [30, 0.24907, 0.01362, -0.05568], [67, 3.818, -0.04958, 0.23822]], [61, 0.07156, [38, 0.24795, -0.0443, 0.01246], -0.20912]]], [25, 0.01171, [26, 0.02603, [116, 0.72362, [59, 0.25535, 6e-05, 0.14026], [28, 0.13311, -0.18852, -0.0131]], [94, 0.04509, 0.19489, 0.0045]], [24, 0.02854, [73, -3.71177, -0.02375, -0.18458], 0.05348]], [51, 7.2, [55, 0.07816, [24, 0.06627, [111, 0.31155, -0.0959, 0.00275], [25, 0.0, 0.12826, -0.03916]], -0.12641], [48, 0.21954, [17, 0.21434, [62, -4.5, 0.08781, 0.00115], 0.15499], [5, 5.01479, [11, 8.20495, -0.25486, -0.08198], [93, 0.32258, -0.00559, 0.15838]]]], [26, 0.00718, [68, 1.14298, [51, 13.0, [11, 7.34254, -0.11806, 0.03546], [31, -0.10139, -0.03015, 0.13343]], [91, 0.07466, [18, -0.01899, 0.12602, 0.00708], [20, 0.0, -0.08717, -0.01063]]], [51, 24.7, [62, 7.1, [14, 0.00475, -0.0338, 0.13393], -0.20385], 0.12426]], [125, 0.66667, [125, 0.51768, [48, 0.16133, [117, -3.58033, 0.01382, -0.03962], [48, 0.20142, 0.04392, -0.01648]], [35, 0.98873, -0.03253, 0.21719]], [111, 0.81426, [57, 0.06035, 0.04542, [112, 0.90806, -0.1691, -0.02457]], 0.07031]], [13, 0.06157, [61, -0.00742, [11, 7.71735, 0.0996, [68, 1.09738, 0.05554, -0.11807]], [108, 0.84531, [108, 0.68845, -0.04293, -0.18309], 0.03457]], [7, 4.90527, [116, 0.20024, [24, 0.07932, 0.00284, -0.16927], [100, -0.00146, 0.33321, 0.03416]], [38, 0.16166, [69, 4.96981, -0.29115, -0.02792], [38, 0.17386, 0.11563, -0.00113]]]], [68, 0.74449, [21, -0.03685, [11, 8.1019, [27, -0.00031, -0.11325, -0.01756], [74, -4.39438, 0.12689, 0.00931]], [39, 0.38462, -0.01073, -0.15391]], [59, -0.16513, 0.10572, [56, -0.15069, -0.15586, [68, 1.14298, 0.02394, -0.00823]]]], [26, 0.00718, [101, 0.00226, [126, 0.05872, [37, 1.31818, 0.03845, -0.17552], [21, 0.02083, 0.01783, 0.27431]], [70, 0.97625, [70, 0.90261, -0.00716, -0.19252], [25, -6e-05, 0.02188, -0.02784]]], [7, 7.0111, [0, 6.20859, [116, 0.23425, 0.01152, -0.10322], -0.26735], [98, 0.65, -0.0227, 0.17292]]], [82, -0.29791, [115, 0.00428, 0.06092, [19, -0.00421, [13, 0.32742, 0.0404, -0.08474], -0.13049]], [100, -0.10883, [94, 0.04706, -0.01873, 0.12878], [13, 0.99919, [13, 0.9987, 0.00232, 0.14638], [76, -2.97274, -0.15034, -0.0092]]]], [61, -0.0345, [26, 0.00106, -0.11484, 0.04957], [125, -0.37067, [116, 0.13708, 0.07618, [3, 5.97177, -0.12522, -0.01055]], [128, -0.15545, [33, 0.23052, 0.01964, 0.25049], [102, -1.64779, -0.17577, 0.00156]]]], [13, 0.06157, [25, -0.00293, [9, 0.85134, -0.01292, -0.12669], [63, 5.8145, [61, -0.00253, 0.16712, -0.00977], [104, -2.71199, 0.06934, -0.09285]]], [46, 0.41851, [93, 0.32258, [30, 0.24907, 0.01329, -0.05196], [67, 3.818, -0.04778, 0.21721]], [61, 0.07156, [38, 0.24795, -0.04069, 0.01157], -0.19193]]], [126, 0.08894, [126, 0.08509, [62, 8.44375, [30, -0.33382, 0.10821, 0.00457], [62, 17.9375, -0.07346, 0.07282]], [70, 0.8407, [10, 0.90318, 0.09074, -0.06115], 0.2728]], [96, -2.89262, [90, 0.00429, [127, 0.21148, 0.00113, -0.20585], [46, 0.17813, -0.34076, -0.0454]], [35, 0.98873, [35, 0.65962, 0.1025, -0.18394], 0.37121]]], [68, 0.74449, [21, -0.03685, [68, 0.43765, [76, -5.42838, -0.03729, 0.065], [22, -0.05889, -0.00394, -0.10094]], [39, 0.38462, -0.01088, -0.14484]], [59, -0.16513, 0.09661, [56, -0.15069, -0.14336, [68, 1.14298, 0.02259, -0.00747]]]], [126, 0.08894, [126, 0.08509, [62, 8.44375, [13, 0.7775, -0.00266, 0.05801], [119, -0.01716, -0.19666, -0.02172]], [92, 0.24457, -0.02799, 0.20725]], [60, 0.10336, [21, 0.12126, [110, 0.78239, -0.02064, 0.12841], -0.28434], 0.11996]], [40, 3.0, [10, 0.99846, [28, -0.02083, [38, 0.10363, 0.18415, 0.00151], [8, 6.16759, -0.03083, -0.18845]], [11, 6.43294, [95, 12.8, -0.01848, -0.18858], [11, 6.82925, 0.15965, 0.01479]]], [105, 0.84531, -0.14768, 0.01866]], [125, 0.66667, [125, 0.51768, [48, 0.16133, [18, -0.06648, 0.03697, -0.02605], [48, 0.20142, 0.04081, -0.01561]], [35, 0.98873, -0.02715, 0.20118]], [11, 9.47111, [17, 0.0677, 0.05584, [102, 0.94702, -0.20801, -0.06107]], 0.07748]]]), (8.00947, 0.08, [[74, -4.2365, [8, 2.66275, -2.83092, -1.2858], [0, 5.5835, 0.22814, 1.63792]], [74, -4.2365, [0, 2.63906, -2.59975, -1.17378], [0, 5.5835, 0.20991, 1.50706]], [74, -3.82442, [113, 0.15301, -2.25864, -0.79925], [8, 6.16759, 0.47158, 1.72147]], [74, -3.65308, [8, 2.98269, -2.08564, -0.6759], [8, 6.16759, 0.48891, 1.58407]], [74, -4.39438, [3, 2.34181, -2.23064, -1.115], [0, 5.05625, -0.09937, 1.02758]], [0, 4.30407, [74, -5.29145, -1.78804, -0.63544], [72, -2.27191, 0.15462, 1.1323]], [74, -3.31562, [8, 3.24824, -1.55515, -0.38269], [35, 0.45548, -0.12464, 0.99157]], [0, 4.44265, [73, -5.6282, -1.63937, -0.56262], [47, 6.42308, 0.43517, 1.79867]], [76, -3.48215, [74, -5.0338, -1.34055, -0.34581], [118, 0.40388, 0.45269, 1.59195]], [79, -3.37876, [8, 3.51469, -1.1634, -0.26815], [38, 1.03592, 0.79615, -0.32633]], [0, 4.79579, [107, 0.09183, -1.46856, -0.40219], [47, 6.42308, 0.43613, 1.64038]], [0, 5.05625, [8, 3.51469, -1.00235, -0.16754], [47, 6.42308, 0.46945, 1.59791]], [72, -3.0651, [8, 3.74393, -0.88221, -0.14304], [38, 1.03592, 0.74773, -0.32287]], [0, 5.05625, [120, -5.70917, -1.20804, -0.26755], [35, 0.63326, 0.05375, 0.81958]], [74, -2.85046, [73, -4.67178, -0.76262, -0.10764], [38, 1.03592, 0.71133, -0.31376]], [8, 5.62632, [8, 3.74393, -0.70212, -0.04279], [36, 0.43374, 0.93711, -0.02023]], [76, -3.66123, [74, -6.25103, -1.18303, -0.3144], [8, 6.33655, 0.1383, 0.88907]], [2, 4.1795, [8, 1.97089, -1.09318, -0.36723], [118, 0.40388, 0.13987, 1.0304]], [72, -2.50099, [73, -5.898, -0.86224, -0.15832], [25, -0.03393, -0.32571, 0.64924]], [8, 5.62632, [74, -4.62285, -0.53291, -0.03752], [35, 0.56626, -0.06113, 0.74422]], [118, -1.58916, [8, 3.90737, -0.47107, 0.00218], [38, 1.03592, 0.75407, -0.26114]], [8, 6.33655, [74, -4.39438, -0.43085, 0.03235], [35, 0.81213, 0.26212, 1.03435]], [8, 5.62632, [74, -6.25103, -0.82677, -0.11141], [35, 0.56626, -0.06255, 0.61118]], [116, 0.3202, [8, 1.97089, -0.76742, -0.11748], [25, -0.03393, -0.26225, 0.4837]], [8, 6.33655, [76, -5.02225, -0.4057, 0.0028], [41, 4.0, 0.45242, 1.87459]], [118, -1.58916, [0, 2.07944, -0.62945, -0.07319], [38, 1.03592, 0.57974, -0.25073]], [8, 6.48419, [63, 4.72739, 0.03209, -0.32294], [41, 4.0, 0.45803, 1.77557]], [116, 0.3202, [118, -6.30667, -0.61595, -0.09755], [87, 0.02608, 0.13047, 0.73448]], [59, 0.15764, [67, 4.70889, -0.20993, 0.1178], [9, 1.12, -0.14611, 0.90903]], [8, 6.48419, [79, -4.72065, -0.28999, 0.01899], [41, 4.0, 0.39631, 1.55331]], [118, -0.19928, [69, 3.97029, -0.24452, 0.03941], [36, 0.27273, 0.61922, -0.31349]], [116, 0.3202, [72, -6.28254, -0.50934, -0.07772], [25, -0.03393, -0.2624, 0.3416]], [8, 6.48419, [63, 4.72739, 0.02131, -0.23617], [47, 6.42308, 0.28877, 0.99214]], [59, 0.15764, [1, 4.46662, -0.17919, 0.06422], [19, 0.08646, 0.18643, 0.88808]], [8, 6.48419, [10, 0.87997, -0.23017, 0.02075], [48, 0.24141, 0.49091, -0.15985]], [59, 0.15764, [69, 3.97029, -0.18649, 0.04496], [89, -0.00022, -0.00102, 0.73528]], [116, 0.42017, [78, -6.23615, -0.41544, -0.0387], [25, -0.03393, -0.22893, 0.40396]], [118, 0.98123, [63, 4.72739, 0.03244, -0.18639], [9, 1.12, -0.46869, 0.66578]], [8, 6.6978, [10, 0.87997, -0.19816, 0.02575], [47, 4.21797, 0.24274, 0.89981]], [116, 0.3202, [4, 1.68168, -0.49984, -0.06081], [87, 0.02608, 0.04115, 0.50487]], [8, 6.6978, [25, -0.03393, -0.34297, -0.006], [47, 4.21797, 0.21829, 0.81638]], [116, 0.42017, [105, 0.93987, -0.04087, -0.5819], [35, 0.81213, -0.05357, 0.41932]], [8, 5.76035, [25, -0.03393, -0.45075, -0.04182], [125, -0.4485, -0.30167, 0.24041]], [10, 0.92999, [4, 1.68168, -0.45411, -0.0909], [63, 4.72739, 0.15206, -0.18041]], [118, 0.98123, [126, 0.53715, -0.04058, 0.4296], [19, 0.02331, -0.11529, 0.64706]], [116, 0.42017, [105, 0.93987, -0.03412, -0.54203], [87, 0.02608, 0.04646, 0.5306]], [36, 0.54452, [4, 4.05859, -0.11233, 0.13404], [102, 1.24941, -0.1164, -0.38157]], [8, 6.6978, [25, -0.03393, -0.2782, -0.00442], [28, 0.13311, 0.13051, 0.5398]], [116, 0.3202, [118, -6.30667, -0.29985, -0.03484], [96, -2.89262, 0.0419, 0.47727]], [35, 0.41667, [15, 0.10532, -0.12, -0.37739], [73, -1.48993, -0.01836, 0.22115]], [8, 6.6978, [90, -0.00782, -0.12362, 0.02948], [47, 4.21797, 0.14599, 0.5912]], [116, 0.21653, [4, 1.68168, -0.37816, -0.0536], [25, -0.03393, -0.21344, 0.12812]], [96, -3.25613, [105, 0.93987, -0.04813, -0.38837], [116, 0.42017, 0.01025, 0.3054]], [35, 0.37275, [15, 0.10532, -0.11113, -0.38024], [4, 3.9306, -0.09952, 0.09072]], [8, 6.6978, [24, 0.0, 0.0479, -0.08945], [28, 0.13311, 0.09011, 0.43618]], [91, 0.09894, [102, 2.14014, -0.03277, -0.38534], [56, 0.27288, 0.04801, 0.49957]], [126, 0.53715, [19, 0.03045, -0.05748, 0.09922], [61, -0.01147, -0.1148, 0.67647]], [116, 0.42017, [105, 0.93987, -0.02098, -0.47097], [90, 0.00429, 0.00846, 0.33924]], [35, 0.37275, [15, 0.10532, -0.09715, -0.34097], [69, 2.56495, -0.15493, 0.05969]], [87, -0.14545, [20, 0.06451, -0.07171, -0.37148], [63, 4.72739, 0.08624, -0.08974]], [118, 0.98123, [126, 0.53715, -0.0278, 0.32861], [16, 0.0, -0.24822, 0.40924]], [8, 6.6978, [24, 0.0, 0.04192, -0.07782], [115, 0.14948, 0.00444, 0.30604]], [4, 1.68168, [51, 11.0, -0.42975, -0.20173], [35, 0.37275, -0.13064, 0.03754]], [90, -0.00782, [1, 6.78056, -0.09867, 0.1506], [116, 0.3202, -0.01346, 0.14451]], [25, -0.03393, [67, 4.27978, -0.52823, -0.06509], [31, 1.84301, 0.00594, 0.54524]], [45, 0.65325, [27, -0.00408, 0.07231, -0.04916], [53, 0.62701, 0.01282, 0.80623]], [25, -0.03393, [67, 4.27978, -0.48742, -0.06253], [31, 1.84301, 0.00573, 0.50253]], [78, -6.23615, [4, 1.68168, -0.28831, -0.1153], [68, 0.83493, -0.10334, 0.04264]], [109, 0.18385, [11, 8.85588, -0.17618, 0.04829], [32, 0.65325, 0.01213, 0.42565]], [87, -0.14545, [105, 0.93987, -0.06449, -0.41312], [63, 4.72739, 0.07094, -0.072]], [25, -0.03393, [69, 4.47734, -0.31909, 0.01412], [116, 0.49477, -0.01, 0.197]], [87, 0.00424, [102, 2.14014, -0.0229, -0.30361], [46, 0.23438, 0.22408, -0.00914]], [8, 5.50536, [100, 0.00643, 0.02108, -0.12586], [17, 0.27449, 0.09889, -0.31584]], [4, 1.68168, [51, 11.0, -0.36415, -0.16503], [68, 0.83493, -0.09657, 0.03375]], [27, 0.00646, [10, 0.89255, -0.05035, 0.07723], [118, 0.98123, -0.10041, 0.27893]], [109, 0.18385, [111, 0.27966, -0.23953, -0.03593], [32, 0.65325, 0.01127, 0.37463]], [87, -0.14545, [39, 0.61538, -0.05629, -0.39193], [27, 0.0, 0.08759, -0.03395]], [116, 0.42017, [106, 0.93987, -0.01145, -0.37082], [90, 0.00429, -0.00012, 0.24824]], [8, 6.6978, [102, 2.14014, -0.00668, -0.32517], [38, 0.1558, -0.06231, 0.21725]], [69, 2.56495, [82, -0.29791, -0.24953, -0.0739], [68, 0.83493, -0.08582, 0.04378]], [25, -0.03393, [4, 5.69739, -0.41222, -0.04595], [31, 1.84301, 0.00459, 0.42346]], [54, 0.14676, [11, 8.85588, -0.16105, 0.04406], [126, 0.53715, 0.00849, 0.34303]], [27, -0.00408, [41, 3.0, 0.03117, 0.34492], [67, 4.12537, -0.10083, 0.01247]], [17, 0.27449, [56, 0.27288, -0.00649, 0.27739], [83, 1.96235, 0.04159, -0.33657]], [87, -0.14545, [39, 0.61538, -0.04914, -0.35719], [46, 0.26772, 0.08388, -0.0225]], [26, -0.01369, [120, -1.12702, -0.14461, 0.24046], [76, -1.54944, -0.01171, 0.13544]], [4, 1.68168, [51, 11.0, -0.30114, -0.13361], [87, 0.00424, -0.02224, 0.06654]], [27, -0.00408, [28, 0.43565, 0.03724, 0.44472], [62, -2.7, -0.09263, 0.015]], [27, 0.00646, [48, 0.16133, -0.02302, 0.08606], [118, 0.98123, -0.07968, 0.22156]], [63, 4.8828, [68, 0.88371, -0.0828, 0.06021], [101, 0.00226, 0.00279, -0.18388]], [25, -0.03393, [120, -2.80104, -0.38132, -0.04001], [31, 1.84301, 0.00449, 0.33846]], [69, 2.56495, [108, 0.90806, -0.12026, 0.09214], [26, -0.01369, -0.0947, 0.03241]], [54, 0.14676, [11, 8.85588, -0.14199, 0.0453], [45, 0.65325, 0.00667, 0.30732]], [49, 0.07633, [6, 9.42142, -0.02486, 0.21846], [96, -3.25613, -0.01946, 0.17113]], [68, 0.83493, [67, 3.818, 0.20878, -0.08864], [67, 4.12537, -0.04921, 0.06949]], [17, 0.27449, [56, 0.27288, -0.0049, 0.22585], [83, 1.96235, 0.04697, -0.29417]], [100, 0.00643, [47, -1.14905, -0.03835, 0.12916], [6, 7.34254, -0.12572, 0.03833]], [102, 2.14014, [59, 0.25535, 0.00079, 0.28921], [120, -1.87772, -0.40477, 0.08584]], [107, 0.027, [28, 0.0, -0.25002, -0.05436], [46, 0.30451, 0.04839, -0.02952]], [109, 0.18385, [28, 0.08551, -0.00991, -0.18793], [32, 0.65325, 0.00773, 0.27985]], [27, -0.00526, [28, 0.43565, 0.03341, 0.4662], [67, 4.12537, -0.07547, 0.01088]], [25, -0.03393, [4, 5.69739, -0.32615, -0.03327], [31, 1.84301, 0.00444, 0.2921]], [87, -0.14545, [39, 0.61538, -0.03626, -0.3396], [46, 0.23438, 0.07618, -0.01972]], [49, 0.02549, [59, 0.03625, -0.03626, -0.26724], [126, 0.53715, 0.00726, 0.27601]], [6, 9.12197, [87, 0.00424, -0.03363, 0.04065], [35, 0.37275, -0.00482, 0.22158]], [27, -0.00408, [41, 3.0, 0.0209, 0.27336], [109, 0.40323, -0.07094, 0.01393]], [112, 0.97106, [56, 0.27288, -0.00309, 0.16706], [11, 9.63557, -0.25899, 0.01248]], [100, 0.00643, [47, -1.14905, -0.03157, 0.11195], [6, 7.47392, -0.10811, 0.03954]], [4, 1.68168, [82, -0.29791, -0.22842, -0.0737], [46, 0.30451, 0.04268, -0.02526]], [25, -0.0136, [11, 9.63557, -0.13321, 0.08155], [116, 0.49477, -0.00355, 0.11903]], [102, 2.14014, [118, -0.19928, -0.00605, 0.10402], [120, -1.87772, -0.35643, 0.07654]], [27, 0.00646, [48, 0.16133, -0.02422, 0.07656], [108, 0.97106, -0.05868, 0.23913]], [100, 0.00643, [13, 0.99919, 0.06063, -0.11665], [6, 7.68685, -0.09126, 0.04464]], [63, 4.8828, [46, 0.34045, 0.07902, -0.02477], [30, -0.20565, 0.08133, -0.10011]], [25, 0.01171, [100, 0.00643, 0.03665, -0.02961], [87, -0.0274, -0.32791, 0.10983]], [10, 0.80957, [11, 9.63557, -0.09932, 0.12507], [59, -0.16513, 0.32285, 0.00545]], [17, 0.27449, [56, 0.27288, -0.00422, 0.18748], [105, 0.97106, -0.03528, -0.32881]], [68, 0.83493, [67, 3.818, 0.18715, -0.07323], [59, -0.16513, 0.39926, 0.00681]], [63, 4.8828, [46, 0.34045, 0.07319, -0.02297], [118, -3.97039, -0.00346, -0.16807]], [69, 2.56495, [15, -0.03884, 0.12719, -0.09325], [87, -0.14545, -0.04725, 0.03293]], [26, -0.01369, [60, 0.07773, -0.13259, 0.06247], [76, -1.54944, -0.00636, 0.08654]], [128, 0.00548, [39, 0.46154, -0.00265, 0.10584], [116, 0.49477, -0.05781, 0.07573]], [25, 0.01171, [100, 0.00643, 0.03493, -0.02844], [87, -0.0274, -0.30227, 0.09745]], [27, -0.00408, [41, 3.0, 0.01724, 0.24131], [109, 0.40323, -0.05994, 0.01123]], [6, 9.12197, [13, 0.99919, 0.00649, -0.08813], [114, 0.31155, 0.01476, 0.21054]], [112, 0.97106, [56, 0.27288, -0.0025, 0.13974], [103, 0.19662, -0.04539, -0.28159]], [102, 2.14014, [118, -0.19928, -0.00523, 0.09016], [54, 0.4114, -0.46331, -0.01992]], [27, 0.01683, [48, 0.16133, -0.01991, 0.04621], [67, 4.27978, -0.24722, -0.01496]], [4, 1.68168, [82, -0.29791, -0.19744, -0.04074], [100, 0.00381, 0.03501, -0.02469]], [68, 0.83493, [63, 3.09104, -0.10211, 0.01148], [59, -0.16513, 0.37005, 0.00647]], [128, 0.00548, [10, 0.80957, -0.06091, 0.04499], [108, 0.97106, -0.03809, 0.2337]], [6, 9.42142, [38, 1.42285, 0.00299, -0.12586], [30, 0.24907, 0.06349, 0.30804]], [87, -0.14545, [39, 0.61538, -0.02574, -0.29832], [27, -0.00653, 0.08123, -0.0074]], [49, 0.07633, [106, 0.93987, -0.00239, -0.16131], [108, 0.81426, 0.36747, 0.03255]], [69, 2.56495, [15, -0.03884, 0.11939, -0.08227], [68, 0.88371, -0.04794, 0.02798]], [63, 4.8828, [46, 0.34045, 0.06619, -0.02205], [118, -3.97039, 0.00037, -0.15305]], [13, 0.99919, [100, 0.00381, 0.05661, -0.03209], [110, 0.78239, -0.12251, 0.0726]], [6, 9.12197, [13, 0.99919, 0.00516, -0.07637], [33, 0.18367, 0.1433, -0.08364]], [54, 0.14676, [111, 0.34298, -0.15145, -0.00736], [35, 0.99832, 0.0014, 0.14987]], [27, 0.00888, [48, 0.16133, -0.02039, 0.05868], [121, 0.0, -0.06554, 0.12774]], [87, -0.14545, [70, 0.87355, 0.02146, -0.10503], [63, 4.72739, 0.03676, -0.04325]], [25, 0.01171, [26, 0.02603, -0.00031, 0.16529], [87, -0.0274, -0.26785, 0.08908]], [68, 0.83493, [67, 3.818, 0.17105, -0.06127], [59, -0.16513, 0.3403, 0.0054]], [37, 1.22915, [122, -4.42463, 0.31064, -0.06503], [63, 1.38629, 0.25475, 0.00267]], [48, 0.24141, [103, 0.19662, 0.00104, 0.1692], [120, -2.92876, -0.20958, -0.00766]], [17, 0.27449, [77, 2.15134, -0.00293, 0.17354], [105, 0.97106, -0.01807, -0.28304]], [128, 0.00548, [39, 0.46154, -0.00257, 0.09003], [33, 0.25953, -0.00863, -0.1633]], [25, 0.01171, [100, 0.01217, 0.02671, -0.02809], [87, -0.0274, -0.25255, 0.07577]], [109, 0.18385, [34, 1.0, -0.15844, 0.00307], [32, 0.65325, 0.00434, 0.21239]], [90, -0.01681, [1, 6.57751, -0.1166, 0.18734], [27, -0.00653, 0.05266, -0.00897]], [13, 0.99919, [69, 5.97889, -0.00325, 0.13244], [38, 0.1558, -0.18893, 0.00191]], [68, 0.83493, [67, 3.818, 0.16025, -0.06031], [59, -0.16513, 0.30027, 0.00605]], [13, 0.06157, [116, 0.20024, -0.02691, -0.28529], [32, 0.158, 0.02901, -0.02859]], [36, 0.00168, [115, 0.11717, -0.23047, 0.1671], [102, 2.14014, -0.00052, -0.19129]], [4, 1.68168, [111, 0.05975, -0.22379, -0.06334], [90, -0.00782, -0.0284, 0.02205]], [68, 0.88371, [36, 0.41176, -0.13196, -0.01523], [100, -0.00146, 0.07293, -0.01727]], [67, 3.818, [48, 0.21954, -0.01467, -0.20926], [46, 0.41851, 0.06461, -0.02769]], [37, 1.22915, [118, -3.79018, 0.0379, -0.12008], [63, 1.38629, 0.2312, 0.00246]], [69, 2.56495, [11, 5.32237, -0.2255, -0.03701], [89, -0.00022, -0.01369, 0.04273]], [6, 9.42142, [38, 1.42285, 0.00241, -0.10433], [2, 7.01803, 0.00085, 0.21725]], [25, 0.01171, [125, 0.20247, 0.017, -0.03604], [87, -0.0274, -0.22922, 0.06375]], [35, 0.99832, [102, 2.14014, -0.00083, -0.17182], [115, 0.11717, -0.2093, 0.15667]], [13, 0.99919, [13, 0.9987, 0.00171, 0.19896], [110, 0.78239, -0.10795, 0.06697]], [49, 0.07633, [11, 6.19975, -0.11407, 0.00085], [108, 0.81426, 0.33224, 0.02571]], [63, 4.8828, [46, 0.34045, 0.05664, -0.01896], [104, -0.83971, 0.00388, -0.13071]], [37, 1.30188, [51, 13.6, -0.07657, 0.03472], [8, 5.62632, -0.01373, 0.07286]], [27, 0.00888, [48, 0.16133, -0.01765, 0.05067], [121, 0.0, -0.05742, 0.11748]], [48, 0.24141, [17, 0.21434, 0.00226, 0.22228], [120, -2.92876, -0.1821, -0.00674]], [128, 0.0526, [68, 0.88371, -0.04099, 0.03514], [33, 0.25953, -0.00963, -0.17638]], [120, -4.78366, [54, 0.61891, 0.0113, -0.10323], [46, 0.14558, 0.05923, -0.00843]], [100, 0.01217, [29, -0.04329, -0.01858, 0.0823], [54, 0.4114, -0.10574, 0.0199]], [13, 0.06157, [116, 0.20024, -0.02443, -0.25946], [32, 0.158, 0.02561, -0.02482]], [56, 0.20759, [102, 1.24941, 0.00236, -0.1245], [112, 0.75113, 0.40269, -0.00175]], [37, 1.30188, [122, -4.42463, 0.22852, -0.03886], [8, 5.62632, -0.01209, 0.06841]], [13, 0.99919, [100, 0.00381, 0.04552, -0.02579], [38, 0.14874, -0.18164, -0.00163]], [36, 0.00168, [115, 0.11717, -0.18336, 0.14058], [102, 2.14014, -0.00079, -0.15443]], [25, 0.01171, [26, 0.02603, -0.00053, 0.14351], [29, 0.02727, -0.19583, 0.09882]], [128, 0.00548, [47, 8.97494, 0.01186, 0.33205], [108, 0.97106, -0.02979, 0.20092]], [15, -0.09305, [9, 0.87071, -0.02117, -0.26655], [19, 0.22506, 0.00309, 0.21643]], [120, -4.78366, [54, 0.61891, 0.01001, -0.09704], [68, 0.88371, -0.04064, 0.02573]], [90, -0.01681, [1, 6.57751, -0.09951, 0.16155], [13, 0.99919, 0.01545, -0.04857]], [17, 0.27449, [77, 2.15134, -0.00308, 0.15551], [105, 0.97106, -0.00234, -0.24332]], [128, 0.0526, [35, 0.98873, 0.00721, 0.1682], [33, 0.25953, -0.00899, -0.16401]], [112, 0.71973, [75, -1.62949, -0.00499, 0.16702], [33, 0.18367, 0.01359, -0.13591]], [56, 0.27288, [125, 0.29024, 0.00811, -0.06573], [112, 0.75113, 0.39797, 0.01033]], [37, 1.30188, [51, 13.6, -0.0692, 0.03137], [13, 0.09323, -0.08775, 0.02588]], [100, 0.01217, [29, -0.04329, -0.01728, 0.07665], [54, 0.4114, -0.09276, 0.01548]], [6, 4.10468, [11, 5.32237, -0.27545, -0.03194], [37, 1.0, 0.13331, 9e-05]], [37, 1.22915, [118, -3.79018, 0.0421, -0.11145], [63, 1.38629, 0.21131, 0.00142]], [6, 9.42142, [3, 7.25647, 3e-05, -0.16093], [2, 7.01803, -0.00509, 0.18804]], [25, 0.01171, [26, 0.02603, -0.00044, 0.13135], [87, -0.0274, -0.19068, 0.05076]], [27, -0.00526, [28, 0.43565, 0.01325, 0.33717], [3, 5.97177, -0.02725, 0.03781]], [13, 0.99919, [100, 0.00381, 0.04301, -0.02448], [49, 0.0524, 0.02631, -0.13308]], [94, 0.04509, [26, 0.02603, 0.01418, 0.31499], [25, -0.0044, -0.06194, 0.00329]], [110, 0.78239, [29, 0.72166, -0.00085, -0.19087], [105, 0.84531, 0.12597, -0.02103]], [13, 0.99919, [13, 0.9987, 0.00139, 0.16947], [49, 0.0524, 0.02164, -0.12311]], [108, 0.02894, [24, 0.02854, -0.16098, 0.06879], [8, 4.20119, -0.02428, 0.01782]], [68, 0.83493, [67, 3.818, 0.16964, -0.04799], [59, -0.16513, 0.26407, 0.00383]], [37, 1.30188, [112, 0.18574, -0.18726, -0.01121], [13, 0.09323, -0.08046, 0.02461]], [32, 0.158, [79, -2.81026, -0.00762, 0.06411], [96, -2.89262, -0.05392, 0.08734]], [82, -0.29791, [97, 12.191, -0.02118, -0.27654], [100, 0.00381, 0.02725, -0.0156]], [27, -0.00408, [41, 3.0, 0.00668, 0.19152], [3, 5.97177, -0.02715, 0.03575]], [13, 0.99919, [100, 0.00381, 0.03974, -0.02258], [38, 0.14874, -0.16479, 0.00089]], [68, 0.83493, [67, 3.818, 0.15535, -0.04706], [59, -0.16513, 0.25056, 0.00404]], [25, 0.01171, [27, -0.01308, 0.05598, -0.00417], [17, 0.01347, -0.16109, 0.0821]], [90, -0.01681, [2, 6.77947, -0.08473, 0.16254], [128, 0.00548, 0.02356, -0.01847]], [51, 7.2, [25, -0.00045, 0.03461, -0.0879], [45, 0.65325, 0.00391, 0.17043]], [48, 0.24141, [17, 0.21434, 0.00135, 0.20483], [120, -2.92876, -0.15895, -0.00243]], [32, 0.158, [63, 4.72739, 0.03565, -0.02779], [109, 0.46572, -0.08049, 0.02796]], [68, 0.83493, [15, -0.03147, -0.01151, -0.12304], [122, -4.42463, 0.22385, 0.00345]], [82, -0.29791, [115, 0.00428, 0.11277, -0.1095], [90, -0.00782, -0.02354, 0.01892]], [112, 0.71973, [75, -1.62949, -0.00409, 0.1467], [33, 0.18367, 0.01134, -0.12002]], [11, 6.19975, [60, -0.02829, 0.35995, -0.09692], [105, 0.18574, -0.04666, 0.01807]], [128, 0.0526, [9, 1.12, 0.00421, 0.12284], [33, 0.25953, -0.00687, -0.14573]], [108, 0.02894, [24, 0.02854, -0.15011, 0.07002], [32, 0.65325, -0.00022, 0.1008]], [100, 0.01217, [101, 0.00851, 0.00794, 0.30523], [54, 0.4114, -0.08176, 0.01428]], [110, 0.78239, [29, 0.72166, -0.00049, -0.17486], [49, 0.04435, -0.03753, 0.08952]], [37, 1.31818, [46, 0.64248, 0.00097, -0.11679], [13, 0.09323, -0.08617, 0.02349]], [27, 0.00888, [48, 0.16133, -0.01607, 0.0428], [121, 0.0, -0.0472, 0.11185]], [112, 0.71973, [75, -1.62949, -0.00361, 0.13723], [126, 0.08509, -0.00611, -0.1835]], [13, 0.99919, [100, 0.00381, 0.03723, -0.02134], [49, 0.0524, 0.02687, -0.11961]], [26, 0.00718, [100, 0.01217, 0.02992, -0.02023], [23, 0.06098, -0.05991, 0.14488]], [110, 0.78239, [29, 0.95205, -0.0027, -0.1982], [49, 0.04435, -0.03399, 0.08729]], [82, -0.29791, [94, 0.05024, -0.01967, -0.248], [27, 0.00888, 0.0137, -0.03029]], [128, -0.15545, [63, 1.09861, 0.35145, 0.01343], [17, -0.11035, -0.14835, -0.00171]], [11, 9.9054, [29, -0.04329, -0.02711, 0.01169], [19, 0.0, 0.13908, -0.05202]], [17, 0.27449, [77, 2.15134, -0.00291, 0.13643], [105, 0.97106, 0.00952, -0.21479]], [37, 1.31818, [46, 0.64248, 0.00036, -0.11072], [13, 0.09323, -0.08038, 0.02239]], [68, 1.30373, [105, 0.84531, 0.02523, -0.12414], [106, 0.84531, -0.04427, 0.05687]], [40, 3.0, [56, 0.20759, -0.00392, 0.06712], [73, 0.68253, -0.26043, 0.13141]], [125, -0.4485, [113, 0.40456, -0.25498, -0.02121], [128, -0.15545, 0.06054, -0.00745]], [68, 0.83493, [13, 0.32742, 0.03472, -0.06162], [59, -0.16513, 0.21983, 0.00345]], [82, -0.29791, [94, 0.05024, -0.02086, -0.23121], [117, -3.58033, 0.02669, -0.0114]], [98, 0.62585, [9, 1.15385, -7e-05, -0.13072], [45, 0.65325, 0.00545, 0.16543]], [37, 1.22915, [118, -3.79018, 0.03882, -0.09602], [63, 1.38629, 0.18319, 0.00079]], [82, -0.29791, [82, -0.31436, 0.02039, -0.13332], [92, 0.24658, -0.02079, 0.01662]], [13, 0.06157, [116, 0.20024, -0.01203, -0.21401], [13, 0.32742, 0.0359, -0.00937]], [11, 9.9054, [26, 0.00718, 0.00412, -0.04631], [19, 0.00089, 0.12882, -0.04631]], [68, 1.30373, [47, 4.21797, 0.01834, -0.23205], [106, 0.81426, -0.0457, 0.0439]], [68, 0.74449, [38, 0.23765, -0.13412, -0.011], [100, -0.00146, 0.03793, -0.01113]], [36, 0.00168, [115, 0.11717, -0.17347, 0.11412], [106, 0.93987, 0.00151, -0.0986]], [110, 0.78239, [29, 0.95205, -0.00256, -0.18037], [69, 5.97889, -0.00693, 0.13062]], [13, 0.99919, [13, 0.9987, 0.00074, 0.15241], [49, 0.0524, 0.02501, -0.11254]], [37, 1.31818, [116, 0.49477, -0.03302, 0.0992], [17, 0.27449, 0.01743, -0.12453]], [29, -0.04329, [116, 0.3202, 0.00267, -0.10212], [106, 0.2703, 0.20578, -0.00278]], [37, 1.22915, [49, 0.10372, -0.00976, -0.25991], [63, 1.38629, 0.16731, 0.00119]], [25, 0.01171, [27, -0.01308, 0.04995, -0.00386], [87, -0.0274, -0.1586, 0.04328]], [105, 0.18574, [111, 0.09183, 0.26891, -0.04905], [11, 6.43294, -0.06621, 0.01853]], [48, 0.24141, [17, 0.21434, 0.00089, 0.18378], [90, 0.03043, -0.05766, 0.16262]], [82, -0.29791, [87, -0.14545, 0.03216, -0.118], [117, -3.58033, 0.02371, -0.0097]], [6, 9.12197, [6, 8.587, 0.00247, -0.0593], [102, 0.94702, 0.09137, -0.05069]], [56, 0.20759, [39, 0.76923, -0.00078, -0.17618], [112, 0.75113, 0.32441, -0.00709]], [116, 0.72362, [115, 0.7744, -0.00015, 0.24496], [0, 6.20859, -0.25885, 0.0319]], [37, 1.42164, [46, 0.41851, 0.00749, -0.06769], [13, 0.09323, -0.11793, 0.02572]], [11, 9.9054, [128, 0.00548, 0.01212, -0.02363], [100, 0.00127, 0.1416, -0.01968]], [108, 0.02894, [24, 0.02854, -0.13335, 0.06819], [63, 4.72739, 0.01289, -0.02344]], [105, 0.18574, [6, 5.83005, 0.28114, -0.04585], [11, 6.43294, -0.06116, 0.01755]], [94, 0.04509, [46, 0.41851, 0.06602, -0.03472], [57, -0.15781, -0.10337, -0.00352]], [68, 1.30373, [105, 0.84531, 0.02257, -0.11145], [106, 0.84531, -0.0398, 0.05176]], [49, 0.07633, [61, 0.01783, 0.00401, -0.08831], [111, 0.05975, 0.28052, 0.01232]], [56, 0.20759, [106, 0.93987, -1e-05, -0.1397], [112, 0.75113, 0.30979, -0.00606]], [116, 0.72362, [115, 0.7744, -6e-05, 0.22502], [0, 6.20859, -0.23895, 0.02679]], [13, 0.06157, [25, -0.00293, -0.14995, 0.00962], [13, 0.32742, 0.03487, -0.00925]], [110, 0.78239, [17, 0.14273, -0.00253, -0.18156], [70, 1.06661, 0.17888, 0.00666]], [37, 1.42164, [116, 0.49477, -0.02405, 0.0859], [13, 0.09323, -0.10688, 0.02441]], [13, 0.99919, [13, 0.9987, 0.00096, 0.13898], [38, 0.14874, -0.14998, 0.00505]], [40, 3.0, [56, 0.20759, -0.00332, 0.05826], [73, 0.68253, -0.23062, 0.11437]], [116, 0.72362, [108, 0.97106, -0.00116, 0.1408], [0, 6.20859, -0.2285, 0.019]], [126, 0.08894, [68, 1.14298, 0.06781, -0.01101], [96, -2.89262, -0.03442, 0.10452]], [48, 0.24141, [103, 0.19662, -0.00073, 0.12395], [120, -2.92876, -0.1396, 0.00261]], [125, 0.29024, [106, 0.93987, 0.01174, -0.09354], [72, 0.94268, -0.053, 0.11323]], [112, 0.21761, [36, 0.29955, -0.18646, -0.00489], [59, -0.16513, 0.24872, 0.00312]], [26, 0.00718, [100, 0.01217, 0.02575, -0.01757], [23, 0.06098, -0.05107, 0.12423]], [37, 1.42164, [127, 0.33647, -0.00259, -0.11774], [13, 0.09323, -0.09859, 0.02361]], [68, 0.83493, [75, -1.62949, -0.04011, 0.11944], [100, -0.00146, 0.04151, -0.01094]], [29, -0.04329, [116, 0.3202, 0.00245, -0.0957], [106, 0.2703, 0.18839, -0.00219]], [82, -0.29791, [70, 0.8407, -0.00022, -0.15281], [90, -0.00782, -0.01762, 0.01472]], [37, 1.30188, [51, 13.6, -0.05493, 0.02832], [38, 0.17386, 0.11714, 0.0024]], [37, 1.42164, [118, -3.79018, 0.0191, -0.04458], [13, 0.09323, -0.09297, 0.02264]], [11, 9.9054, [14, -0.01516, -0.0277, 0.0091], [26, 0.00434, 0.00559, 0.18378]], [25, -0.00674, [59, 0.15764, -0.01552, -0.27884], [58, 0.33646, 0.00184, 0.17553]], [40, 3.0, [18, 0.22698, -0.00069, 0.09713], [62, -0.6, 0.09753, -0.2299]], [17, 0.27449, [77, 2.15134, -0.00203, 0.10596], [41, 2.0, 0.00041, -0.22374]], [106, 0.93987, [57, 0.25668, 0.00888, -0.08881], [57, 0.25668, -0.12613, 0.25058]], [120, -4.78366, [54, 0.61891, 0.02248, -0.08632], [7, 4.90527, 0.05001, -0.00977]], [116, 0.72362, [115, 0.7744, 0.00012, 0.19536], [0, 6.20859, -0.21421, 0.01856]], [125, 0.29024, [33, 0.08461, 0.07765, -0.00035], [105, 0.21759, -0.24898, -0.01452]], [32, 0.09819, [15, 0.04464, -0.00506, -0.22017], [25, -6e-05, 0.03039, -0.01552]], [58, -0.09915, [45, 0.36659, -0.04991, 0.20386], [128, 0.00548, 0.02694, -0.01683]], [8, 4.20119, [48, 0.21954, -0.00685, -0.18624], [7, 4.90527, 0.12611, -0.00672]], [11, 6.19975, [53, 0.50426, -0.1528, 0.08403], [29, -0.04329, -0.01912, 0.02121]], [68, 1.30373, [105, 0.84531, 0.02108, -0.10464], [69, 5.80701, -0.02525, 0.12196]], [110, 0.78239, [29, 0.72166, -0.00095, -0.13561], [49, 0.04435, -0.03233, 0.07563]], [37, 1.51241, [59, -0.16513, 0.15976, -0.01477], [38, 0.24795, 0.15873, 0.00536]], [116, 0.72362, [108, 0.97106, -0.00095, 0.12485], [0, 6.20859, -0.20229, 0.01249]], [128, 0.32743, [33, 0.08293, 0.07058, -0.00112], [67, 4.56044, -0.26261, 0.04025]], [110, 0.78239, [29, 0.95205, -0.00225, -0.15523], [70, 1.06661, 0.1689, 0.00559]], [37, 1.51241, [102, 1.24941, -0.0035, -0.12808], [32, 0.11244, 0.16722, 0.00673]], [82, -0.04959, [119, 0.1005, -0.00099, -0.16078], [54, 0.4114, -0.06075, 0.07681]], [26, 0.00718, [68, 1.14298, 0.02709, -0.01296], [23, 0.06098, -0.04816, 0.11662]], [13, 0.99919, [13, 0.9987, 0.00094, 0.12376], [49, 0.0524, 0.0298, -0.10772]], [105, 0.18574, [6, 5.83005, 0.25363, -0.04129], [11, 6.43294, -0.05403, 0.01563]], [32, 0.09819, [15, 0.04464, -0.00527, -0.20272], [99, 0.35, 0.0248, -0.02274]], [108, 0.02894, [24, 0.02854, -0.12167, 0.06892], [63, 4.72739, 0.01131, -0.02048]], [13, 0.32742, [63, 4.72739, 0.09459, -0.01807], [116, 0.05903, -0.1523, -0.00088]], [68, 0.74449, [38, 0.23765, -0.12621, -0.0078], [112, 0.46534, 0.03169, -0.01115]], [49, 0.10372, [61, 0.039, -0.00321, 0.09282], [37, 1.22915, -0.2478, 0.01675]], [116, 0.72362, [108, 0.97106, -0.00087, 0.11731], [109, 0.8107, -0.19601, 0.01827]], [68, 0.88371, [38, 0.23765, -0.07929, 0.00517], [105, 0.28027, 0.07017, -0.00406]], [126, 0.08894, [68, 1.14298, 0.05792, -0.00837], [96, -2.89262, -0.03154, 0.09417]], [110, 0.78239, [17, 0.14273, -0.00253, -0.15345], [112, 0.71973, 0.12393, -0.00074]], [37, 1.51241, [47, 4.21797, -0.00511, -0.16374], [49, 0.10372, 0.02544, -0.14136]], [7, 4.90527, [3, 4.2017, -0.01181, 0.13141], [38, 0.1558, -0.10797, 0.00936]], [37, 1.0, [54, 0.95702, -0.09105, 0.43838], [38, 0.13972, -0.05553, 0.00368]], [17, 0.27449, [77, 2.15134, -0.00211, 0.10421], [105, 0.97106, 0.02158, -0.19337]], [68, 0.83493, [63, 4.8828, -0.034, 0.152], [122, -4.42463, 0.16277, 0.00249]], [82, -0.29791, [70, 0.8407, 0.0029, -0.14006], [117, -3.58033, 0.02194, -0.00938]], [13, 0.06157, [25, -0.00293, -0.13629, 0.01092], [13, 0.32742, 0.0314, -0.00851]], [10, 0.99846, [119, 0.12265, -0.00444, -0.1805], [28, 0.08551, 0.10047, -0.00824]], [82, -0.04959, [119, 0.1005, -0.00123, -0.14683], [54, 0.4114, -0.05644, 0.07278]], [45, 0.1201, [99, 0.32609, -0.10646, 0.00147], [109, 0.46572, -0.05803, 0.08475]], [108, 0.65702, [116, 0.49477, 0.00052, 0.13633], [49, 0.07202, -0.07041, 0.01273]], [116, 0.72362, [115, 0.7744, 0.00031, 0.16898], [109, 0.8107, -0.18812, 0.01209]], [125, -0.4485, [113, 0.40456, -0.21955, -0.01466], [128, -0.15545, 0.04677, -0.00559]], [25, 0.01171, [26, 0.02603, -0.00053, 0.09702], [19, -0.00981, 0.04818, -0.15667]], [26, 0.00718, [100, 0.01217, 0.02279, -0.01522], [82, -0.20951, 0.02196, -0.08034]], [29, -0.04329, [116, 0.3202, 0.00258, -0.08616], [106, 0.2703, 0.17214, -0.00242]], [37, 1.51241, [108, 0.97106, -0.01445, 0.11999], [53, 0.79986, 0.02874, -0.0849]], [82, -0.29791, [97, 12.191, -0.01717, -0.18352], [39, 0.38462, 0.02182, -0.00798]], [14, -0.01516, [119, -0.00757, -0.00415, -0.17072], [20, -0.01355, 0.12318, -0.00189]], [25, -0.00674, [115, 0.14948, 0.0522, -0.06063], [57, 0.17874, -0.00026, 0.11427]], [33, 0.08461, [35, 0.58824, 0.23967, -0.01078], [110, 0.78239, -0.013, 0.0283]], [40, 3.0, [18, 0.22698, -0.0006, 0.0855], [62, -0.6, 0.10682, -0.21937]], [32, 0.158, [89, 0.0265, 0.01657, -0.07581], [96, -2.89262, -0.038, 0.06525]], [107, 0.59312, [3, 5.03938, 0.00295, -0.11283], [38, 0.14874, -0.06642, 0.03115]], [68, 1.75729, [58, 0.33646, 0.00331, 0.23886], [106, 0.81426, -0.05947, 0.03061]], [106, 0.93987, [122, 0.0, 0.00017, 0.15498], [57, 0.25668, -0.10867, 0.20932]], [17, 0.27449, [79, 3.62125, -0.00045, 0.12942], [72, 0.94268, 0.00726, -0.2036]], [49, 0.10372, [61, 0.039, -0.00249, 0.08162], [37, 1.22915, -0.23497, 0.01448]], [40, 3.0, [106, 0.93987, 0.0053, -0.05466], [62, -0.6, 0.09573, -0.2097]]])]
-
-PLATT = [(1.234507584819041, -14.732399692421508), (1.2466754880290336, -14.826049163435112), (1.2551843483262317, -14.898236347986336)]
-
-STACK_W = [0.591647, 0.562986, 0.457025]
-STACK_B = 0.920895
-TAU = 0.88
-GAMMA = 4.0
-DRIFT_IDX = 87
-EPS = 0.1
-SUM_THRESH = 9.0
-
-
-# ---- fitted ensemble (weights embedded below) ----
-
-def _tree_value(node, x):
-    while isinstance(node, (tuple, list)):
-        node = node[2] if x[node[0]] <= node[1] else node[3]
-    return node
-
-
-def _sigmoid(z):
-    if z >= 0:
-        return 1.0 / (1.0 + math.exp(-z)) if z < 35 else 1.0
-    e = math.exp(z) if z > -35 else 0.0
-    return e / (1.0 + e)
-
-
-def _flatten(node, F, T, L, R, V):
-    idx = len(F)
-    if isinstance(node, (tuple, list)):
-        F.append(node[0]); T.append(node[1]); L.append(0); R.append(0); V.append(0.0)
-        L[idx] = _flatten(node[2], F, T, L, R, V)
-        R[idx] = _flatten(node[3], F, T, L, R, V)
+        vol = 0.0
+    r2 = _r2(xs, ys)
+    def ratio(a, b):
+        return math.log((a + 1.0) / (b + 1.0))
+    r33 = ratio(last(3), _mean(e[-6:-3]) if m >= 6 else lall)
+    r77 = ratio(last(7), _mean(e[:7]) if m >= 7 else lall)
+    base = max(b3, 1.0)
+    pm = math.log((_proj(base, s_shr, RHO) + 1.0) / need)
+    pm_full = math.log((_proj(base, s_shr, 1.0) + 1.0) / need)
+    pm7 = math.log((_proj(max(b7, 1.0), s_shr, RHO) + 1.0) / need)
+    p_flat = 30.0 * max(b3, 0.0)
+    req = _req_slope(base, need)
+    pre_days = max(age - m, 0)
+    pre_avg = (visits - tot) / pre_days if pre_days > 0 else lall
+    long_ratio = ratio(l7, pre_avg) if pre_days > 0 else 0.0
+    share14 = min(tot / max(visits, 1.0), 2.0)
+    young = 1.0 if age < 14 else 0.0
+    stay = 6.0 * favr + 0.025 * sess
+    lb3 = math.log1p(b3); lb7 = math.log1p(b7)
+    f = {}
+    f["log_visits"] = math.log1p(visits)
+    f["lb3"] = lb3; f["lb7"] = lb7
+    f["log_l1"] = math.log1p(l1); f["log_l3"] = math.log1p(l3); f["log_l7"] = math.log1p(l7)
+    f["log_lall"] = math.log1p(lall); f["log_max"] = math.log1p(mxv)
+    f["gap"] = math.log(need / 30.0) - math.log1p(b3)
+    f["req"] = req; f["margin"] = s_shr - req
+    f["s_all"] = s_all; f["s5"] = s5; f["s7"] = s7; f["s_w"] = s_w
+    f["s_ts"] = s_ts; f["s_clean"] = s_clean; f["s_blend"] = s_blend; f["s_shr"] = s_shr
+    f["s_excess"] = s_shr - wk["drift_day"]
+    f["acc"] = acc; f["r2"] = r2; f["r33"] = r33; f["r77"] = r77
+    f["spike_share"] = spike_share
+    f["drop_max"] = math.log((mxv + 1.0) / (l3 + 1.0))
+    f["days_since_max"] = float(m - 1 - mi)
+    f["last_over_max"] = l1 / (mxv + 1.0)
+    f["ups"] = ups; f["streak"] = float(streak); f["cv"] = cv; f["vol"] = vol
+    f["share14"] = share14; f["long_ratio"] = long_ratio
+    f["favr"] = favr; f["log_favr"] = math.log(favr + 0.001)
+    f["sess"] = sess; f["log_sess"] = math.log1p(sess); f["stay"] = stay
+    f["log_age"] = math.log(max(age, 1)); f["age1"] = 1.0 if age == 1 else 0.0
+    f["young"] = young; f["m_days"] = float(m)
+    f["pm"] = pm; f["pm_full"] = pm_full; f["pm7"] = pm7
+    f["log_flat"] = math.log((p_flat + 1.0) / need)
+    f["drift"] = wk["drift"]; f["drift_day"] = wk["drift_day"]
+    f["drift_mean"] = wk["drift_mean"]; f["est_slope"] = wk["est_slope"]; f["est_up"] = wk["est_up_frac"]
+    f["s_x_stay"] = s_shr * stay; f["s_x_drift"] = s_shr * wk["drift"] * 10.0
+    f["lb3_x_stay"] = lb3 * stay; f["pm_x_stay"] = pm * stay
+    f["s_x_lb3"] = s_shr * lb3
+    f["young_x_lb3"] = young * lb3; f["young_x_s"] = young * s_shr
+    f["age1_x_lb3"] = f["age1"] * math.log1p(l1)
+    f["lb3_x_drift"] = lb3 * wk["drift"]; f["stay_x_drift"] = stay * wk["drift"]
+    f["margin_x_stay"] = (s_shr - req) * stay
+    f["s7_minus_s5"] = s7 - s5
+    f["l1_over_b3"] = math.log((l1 + 1.0) / (b3 + 1.0))
+    s4 = _ols(xs[-4:], ys[-4:]) if m >= 4 else s_all
+    f["s4"] = s4
+    f["s5_minus_all"] = s5 - s_all
+    f["s4_minus_s7"] = s4 - s7
+    f["flatten2"] = ratio(last(2), _mean(e[-5:-2])) if m >= 5 else 0.0
+    if m >= 3:
+        a_ = _mean(ys) - s_all * _mean(xs)
+        f["last_resid"] = ys[-1] - (a_ + s_all * (m - 1))
+        f["last2_resid"] = _mean(ys[-2:]) - (a_ + s_all * (m - 1.5))
     else:
-        F.append(-1); T.append(0.0); L.append(0); R.append(0); V.append(float(node))
-    return idx
+        f["last_resid"] = 0.0; f["last2_resid"] = 0.0
+    xs5 = xs[-5:] if m >= 5 else xs
+    mx5 = _mean(xs5)
+    sxx5 = sum((x - mx5) ** 2 for x in xs5)
+    prec5 = sxx5 * (l3 / (l3 + 50.0)) if m >= 3 else 0.0
+    w5 = prec5 / (prec5 + SHRINK_C) if prec5 > 0 else 0.0
+    s5_shr = w5 * s5 + (1 - w5) * wk["drift_day"]
+    f["s5_shr"] = s5_shr
+    f["pm_s5"] = math.log((_proj(base, s5_shr, RHO) + 1.0) / need)
+    f["pm_s5_minus_pm"] = f["pm_s5"] - pm
+    f["s5_x_stay"] = s5_shr * stay
+    if m >= 3:
+        a_p = math.log(max(lall, 1.0)); b_p = s_all
+        for _ in range(10):
+            mus = [math.exp(max(-5.0, min(15.0, a_p + b_p * i))) for i in range(m)]
+            sw_ = sum(mus)
+            mxw = sum(mu * i for i, mu in enumerate(mus)) / sw_
+            myw = sum(mu * (math.log(max(mu, 1e-9)) + (e[i] - mu) / mu) for i, mu in enumerate(mus)) / sw_
+            den_ = sum(mu * (i - mxw) ** 2 for i, mu in enumerate(mus))
+            if den_ <= 0:
+                break
+            b_new = sum(mu * (i - mxw) * ((math.log(max(mu, 1e-9)) + (e[i] - mu) / mu) - myw) for i, mu in enumerate(mus)) / den_
+            a_new = myw - b_new * mxw
+            if abs(b_new - b_p) < 1e-10:
+                b_p = b_new; a_p = a_new; break
+            b_p = b_new; a_p = a_new
+        s_pois = b_p
+        lvl_pois = math.exp(max(-5.0, min(15.0, a_p + b_p * (m - 1))))
+    else:
+        s_pois = s_all; lvl_pois = max(l1, 0.0)
+    prec_p = sxx * (l3 / (l3 + 50.0)) if m >= 2 else 0.0
+    wp = prec_p / (prec_p + SHRINK_C) if prec_p > 0 else 0.0
+    s_pois_shr = wp * s_pois + (1 - wp) * wk["drift_day"]
+    f["s_pois"] = s_pois
+    f["s_pois_shr"] = s_pois_shr
+    f["log_lvl_pois"] = math.log1p(lvl_pois)
+    f["pm_pois"] = math.log((_proj(max(lvl_pois, 1.0), s_pois_shr, RHO) + 1.0) / need)
+    f["pm_pois_b3"] = math.log((_proj(base, s_pois_shr, RHO) + 1.0) / need)
+    f["s_pois_minus_shr"] = s_pois_shr - s_shr
+    f["s_sum5"] = math.log((sum(e[-5:]) + 1.0) / (sum(e[-10:-5]) + 1.0)) / 5.0 if m >= 10 else s5
+    f["s_sum3"] = math.log((sum(e[-3:]) + 1.0) / (sum(e[-6:-3]) + 1.0)) / 3.0 if m >= 6 else s5
+    return f
 
+FEAT_NAMES = ['acc','age1','age1_x_lb3','cv','days_since_max','drift','drift_day','drift_mean','drop_max','elig_slope_p90','est_slope','est_up','favr','flatten2','gap','l1_over_b3','last2_resid','last_over_max','last_resid','lb3','lb3_x_drift','lb3_x_stay','lb7','log_age','log_favr','log_flat','log_l1','log_l3','log_l7','log_lall','log_lvl_pois','log_max','log_sess','log_visits','long_ratio','m_days','margin','margin_x_stay','pm','pm7','pm_full','pm_pois','pm_pois_b3','pm_s5','pm_s5_minus_pm','pm_x_stay','pct_lb3','pct_pm','pct_s_shr','pct_stay','r2','r33','r77','req','s4','s4_minus_s7','s5','s5_minus_all','s5_shr','s5_x_stay','s7','s7_minus_s5','s_all','s_blend','s_clean','s_excess','s_pois','s_pois_minus_shr','s_pois_shr','s_shr','s_sum3','s_sum5','s_ts','s_w','s_x_drift','s_x_lb3','s_x_stay','sess','share14','spike_share','stay','stay_minus_med','stay_x_drift','streak','ups','vol','young','young_x_lb3','young_x_s']
+PCT_KEYS = ["pm", "s_shr", "lb3", "stay"]
 
-_FLAT = []
-for _mdl in MODELS:
-    _trees = []
-    for _t in _mdl[2]:
-        _F, _T, _L, _R, _V = [], [], [], [], []
-        _flatten(_t, _F, _T, _L, _R, _V)
-        _trees.append((_F, _T, _L, _R, _V))
-    _FLAT.append((_mdl[0], _mdl[1], _trees))
-
-
-def _probabilities(X):
-    probs = []
-    exp = math.exp
-    for x in X:
-        z = STACK_B + GAMMA * x[DRIFT_IDX]
-        for j, (init, lr, trees) in enumerate(_FLAT):
-            raw = init
-            for F, T, L, R, V in trees:
-                node = 0
-                f = F[0]
-                while f >= 0:
-                    node = L[node] if x[f] <= T[node] else R[node]
-                    f = F[node]
-                raw += lr * V[node]
-            a, b = PLATT[j]
-            v = a * raw + b
-            if v < -12.0:
-                v = -12.0
-            elif v > 12.0:
-                v = 12.0
-            z += STACK_W[j] * v
-        z /= TAU
-        if z >= 0:
-            probs.append(1.0 / (1.0 + exp(-z)) if z < 35 else 1.0)
-        else:
-            e = exp(z) if z > -35 else 0.0
-            probs.append(e / (1.0 + e))
-    return probs
-
-
-_W = [1.0 / math.log2(i + 1) for i in range(1, 12)]
-_DENOM = [0.0] * 12
-for _k in range(1, 12):
-    _DENOM[_k] = _DENOM[_k - 1] + _W[_k - 1]
-
-
-def _pb_step(pmf, p):
-    p = 0.0 if p < 0.0 else 1.0 if p > 1.0 else p
-    new = [v * (1.0 - p) for v in pmf]
-    for k in range(1, len(pmf)):
-        new[k] += pmf[k - 1] * p
-    new[-1] += pmf[-1] * p
-    return new
-
-
-def _expected_points(picks_p, pmf):
-    L = len(picks_p)
-    support = [(R, pmf[R]) for R in range(len(pmf)) if pmf[R] > 1e-12]
-    # Mask DP: prob/num/hits per pick-outcome mask via lowbit recurrence.
-    nmask = 1 << L
-    mprob = [1.0] * nmask
-    mnum = [0.0] * nmask
-    mhits = [0] * nmask
-    base = 1.0
-    for p in picks_p:
-        base *= 1.0 - p
-    for mask in range(1, nmask):
-        lsb = mask & (-mask)
-        bit = lsb.bit_length() - 1
-        prev = mask ^ lsb
-        mnum[mask] = mnum[prev] + _W[bit]
-        mhits[mask] = mhits[prev] + 1
-        mprob[mask] = mprob[prev] * picks_p[bit] / max(1.0 - picks_p[bit], 1e-12)
-    ev = 0.0
-    for mask in range(nmask):
-        prob = mprob[mask] * base
-        if prob <= 0.0:
-            continue
-        num = mnum[mask]
-        hits = mhits[mask]
-        for R, pr in support:
-            B = hits + R
-            if B == 0:
-                pts = 5.0 if L == 0 else 0.0
-            else:
-                denom = _DENOM[max(L, min(B, 10))]
-                score = num / denom if denom > 0 else 0.0
-                pts = 2.0 * ((score >= 0.2) + (score >= 0.4) + (score >= 0.6))
-            ev += prob * pr * pts
-    return ev
-
-
-def _choose(ids, probs):
-    order = sorted(range(len(ids)), key=lambda i: (-probs[i], ids[i]))
-    sp = [probs[i] for i in order]
-    # Suffix Poisson-binomial pmfs: suffix[L] is the pmf of the
-    # breakout count among sp[L:], built once from the tail.
-    mu = sum(sp)
-    var = sum(p * (1.0 - p) for p in sp)
-    kmax = min(60, max(16, int(mu + 10.0 * math.sqrt(var) + 8)))
-    suffix = [None] * (len(sp) + 1)
-    pmf = [0.0] * (kmax + 1)
-    pmf[0] = 1.0
-    suffix[len(sp)] = pmf
-    for i in range(len(sp) - 1, -1, -1):
-        pmf = _pb_step(pmf, sp[i])
-        suffix[i] = pmf
-    evs = [_expected_points([], suffix[0])]
-    for L in range(1, min(10, len(sp)) + 1):
-        evs.append(_expected_points(sp[:L], suffix[L]))
-    best = max(evs)
-    # Within EPS of the best EV prefer the shorter list when few
-    # breakouts are expected: EV gaps that small are inside
-    # calibration noise, and extra picks only add denominator risk
-    # in quiet/normal weeks. Viral weeks keep the full list.
-    e = EPS if sum(sp) < SUM_THRESH else 0.0
-    best_L = min(i for i, v in enumerate(evs) if v >= best - e)
-    return [ids[order[i]] for i in range(best_L)]
-
-
-def _sanitize(games):
-    """Keep well-formed games only: dict records with a string id,
-    first occurrence per id, numeric fields coerced defensively."""
-    clean = []
+def _build(games):
+    # Guard: keep only dict rows with a usable id, deduped by id
+    # (first occurrence wins, deterministic). Valid kit inputs are
+    # unaffected; this only hardens malformed snapshots.
     seen = set()
-    for g in games if isinstance(games, list) else []:
+    clean = []
+    for g in games:
         if not isinstance(g, dict):
             continue
         gid = g.get("id")
-        if not isinstance(gid, str) or not gid or gid in seen:
+        if gid is None or gid in seen:
             continue
         seen.add(gid)
-        try:
-            visits = int(g.get("visits") or 0)
-            favs = int(g.get("favorites") or 0)
-            age = int(g.get("days_since_release") or 1)
-            sess = float(g.get("avg_session_min") or 0.0)
-            daily = [float(v) for v in (g.get("daily_visits") or [])]
-        except (TypeError, ValueError):
-            continue
-        clean.append({"id": gid, "visits": visits, "favorites": favs,
-                      "avg_session_min": sess,
-                      "days_since_release": max(age, 1),
-                      "daily_visits": daily})
-    return clean
+        clean.append(g)
+    games = clean
+    wk = _week_context(games)
+    elig = [g for g in games if (g.get("visits") or 0) < 25000]
+    feats = [_game_feats(g, wk) for g in elig]
+    n = len(elig)
+    for key in PCT_KEYS:
+        order = sorted(range(n), key=lambda i: feats[i][key])
+        for rank, i in enumerate(order):
+            feats[i]["pct_" + key] = (rank + 1.0) / (n + 1.0) if n else 0.5
+    if n:
+        med_stay = _med([f["stay"] for f in feats])
+        sl = sorted(f["s_shr"] for f in feats)
+        p90 = sl[min(n - 1, int(0.9 * n))]
+    else:
+        med_stay = 0.0; p90 = 0.0
+    for f in feats:
+        f["stay_minus_med"] = f["stay"] - med_stay
+        f["elig_slope_p90"] = p90
+    ids = [g["id"] for g in elig]
+    X = [[f[k] for k in FEAT_NAMES] for f in feats]
+    need = [max(100000.0 - float(g.get("visits") or 0), 1.0) for g in elig]
+    pm = [f["pm"] for f in feats]
+    pm_pois = [f["pm_pois"] for f in feats]
+    vol = [f["vol"] for f in feats]
+    return wk, ids, X, need, pm, pm_pois, vol
 
+# ---- fitted weights (selected by nested grouped CV; refit on all 12) ----
+MU = [0.00988721481629379, 0.022365591397849462, 0.12657773664902633, 0.38203784823229736, 5.356129032258065, -0.0031591457381376182, -0.00045130653401970536, 0.12064302376936385, 0.493255272210825, 0.10058451030053289, -0.001042953861985844, 0.4763614243002019, 0.052467210006016916, 0.007500284588401613, 3.3465210231601095, 0.02825231508765845, -0.001295980704006681, 0.6626279235468586, 0.004851847794747838, 4.699263752253698, -0.016462153605040167, 3.1266151650992753, 4.647747949940247, 3.5727746340272803, -3.0875577850588933, -3.3761698516055376, 4.727516067341359, 4.750242819366396, 4.7679686954782765, 4.7270918837007585, 4.807617887226446, 5.243498091577223, 2.557691832527364, 8.06029058782559, 0.3733677622289926, 11.931612903225806, -0.14901844494637786, -0.09744706907652052, -3.1889217646326844, -3.2409723600291516, -3.0126378650054844, -2.970704676928083, -3.079746496318516, -3.2303262821057874, -0.0414045174731001, -2.0901040143088143, 0.4999999999999996, 0.4999999999999999, 0.49999999999999933, 0.5000000000000001, 0.38477130372307194, 0.04590633300032977, 0.180198137376376, 0.16016812419891338, 0.012535970986179668, -0.0027557060227481624, 0.012334308205840952, -0.003651329994425185, 0.0061997651904464246, 0.004733535424768554, 0.015291677008927886, 0.0029573688030868563, 0.01598563820026616, 0.012251096915431038, 0.012954407184898447, 0.011600985786555515, 0.02223687707372237, 0.009726428630818122, 0.020876107883353992, 0.011149679252535837, 0.01604719382674507, 0.025213001295208915, 0.008272769795977755, 0.016935041326549796, 0.03320471810576875, 0.0773580194991408, 0.00797710212883537, 13.898709677419369, 0.5477555831598289, 0.20590270507484632, 0.6622710019715867, 0.03091359015490058, -0.0030260377247468087, 0.6993548387096774, 0.4556823487146062, 0.29514522059882403, 0.2563440860215054, 1.4654378360975564, -0.001507272756809883]
+SD = [0.15190340172372188, 0.14786944146535164, 0.8521694249204814, 0.4416435044479486, 4.8123106095414965, 0.13196946508186833, 0.018852780725981302, 0.13997073725021486, 0.5201650705792504, 0.051304026421396386, 0.01846976959292395, 0.28441210813528967, 0.029846974926636672, 0.5308628263531309, 1.5609565682098197, 0.438973305777507, 0.2674541510875173, 0.2655686445600021, 0.4079211145847054, 1.5311440225923072, 0.6506913254773266, 1.9556087854535869, 1.4910999587763296, 1.5817431155028097, 0.5851886280266666, 1.603284326754816, 1.5710085786189376, 1.5601697388941813, 1.5495171380600676, 1.5128291234889701, 1.6060606172537697, 1.6777677862796532, 0.557380543369241, 1.3149902098839394, 0.9858087294128605, 4.0277599340967605, 0.11133872594275358, 0.09619719162312206, 2.014782605375112, 1.8444360720476995, 2.4012793674334514, 2.2961374473534852, 2.130531711152902, 2.0166368466988587, 0.744577291021623, 1.8285697351863759, 0.28718908620034256, 0.2871890862003426, 0.28718908620034245, 0.28718908620034267, 0.33523025413368884, 0.5978585282749002, 0.6333263069003808, 0.06632350149156455, 0.22728116263371528, 0.17344278204317193, 0.19392395283934122, 0.16918339540445237, 0.08711689204081009, 0.06785628137665357, 0.15100927287806187, 0.11292152372449481, 0.10017538114710006, 0.10438437153397553, 0.09487163406304719, 0.07220042897354223, 0.11571689434632974, 0.044495492953009606, 0.0893563176350365, 0.07626430803890341, 0.21064717344201322, 0.14423384614539952, 0.10243329147749027, 0.1047815618249379, 0.10517836456711731, 0.4471297912792982, 0.05644952527198458, 7.748135707201991, 0.3698692073036709, 0.18319944135857952, 0.3334213641470437, 0.33348800993650307, 0.09726690573493425, 1.0734025955595632, 0.193914969723175, 0.22692957201293995, 0.43661401212433715, 2.557466409311089, 0.03240933665352394]
+MODELS = [([-0.05817231646622223, 0.1276097180109337, -0.01930115724090244, -0.15930460448301045, -0.03759367797365859, -0.03627327328621885, -0.03627327328180658, 0.03154503301971663, -0.026623616577697427, 0.010475587289997212, 0.14177125382733705, -0.12571089356261175, -0.0052885739469787085, 0.2513935174998281, -0.14131960578083727, 0.28195052116587804, -0.20754927833174266, 0.0792264992509576, -0.34363412373433655, 0.19938522042254983, 0.0748404032453084, 0.1671788988700013, 0.16707188680851157, -0.39067346903809963, 0.046908495544868874, 0.2813933057582949, 0.2731087828679757, 0.19313212096564103, -0.08844881024829947, -0.11792973791717286, -0.009533823481524638, 0.17134088381592225, 0.0685876605474383, 0.134490068726383, 0.16772879382885966, 0.09069227955653421, -0.0729676505039324, -0.07015888175237961, 0.061230279256883825, 0.03949617371868616, -0.09595051538992666, 0.026974329709774356, 0.18999363282252366, 0.050530481638556016, -0.02882718917178658, 0.013821983189852427, -0.10050622591947388, 0.2509246127618668, -0.0192140676705227, 0.020325159278479825, 0.0005639997545068408, -0.10795634974756865, -0.2988989086739212, 0.17731700735186318, -0.05133730689241024, 0.03814985613724527, -0.08164657297725367, -0.018908712038632813, 0.10323329996560346, -0.007219604019081691, -0.12108408729868778, -0.02171059804600044, -0.1261206687464454, 0.040519897236700145, 0.14451410835732137, 0.05983360054253088, 0.041235790801593813, 0.04758139212855385, 0.06438623713619648, 0.04767839179624151, 0.16998133345734068, -0.014858057922745, 0.13768226125840827, -0.19802061621214354, 0.05900783365225388, 0.10047460408654646, 0.15690808260133132, -0.025851439134043322, -0.12876322994293343, -0.09111656712673406, -0.017859080766717283, -0.12754286617180075, 0.05813660612901242, -0.014749644628644325, 0.09097375787849414, -0.1361834281325118, 0.2179810404445594, -0.2515457659466794, 0.012348900434235772], 8.009469726074832, 0.6077167563893863, False)]
+MECH_A = 0.0
+MECH_B = 0.0
+W_MECH = 0.0
+MECH_POIS = False
+LOGIT_BLEND = False
+GV = 0.0
+ALPHA = 1.25
+GAMMA = 0.5
+WEEK = {"zero": [-0.15514126076503967, -0.0437395528955087, 0.02878138779626762, 0.027461591677013248, 0.25], "quiet": [-0.06012575497238459, 0.07682105667536865, 0.03477412225808005, 0.04078901125463659, 0.25], "normal": [0.009421330252706037, 0.13168161275443221, 0.028788830352657002, 0.041026219528909356, 0.25], "viral": [0.19695867656618868, 0.32159563409354797, 0.030550289829412366, 0.05685235755001973, 0.25]}
+TBAR = {"zero": 0.0, "quiet": 3.0, "normal": 6.0, "viral": 14.5}
+
+def _phi(z):
+    return 0.5 * (1.0 + math.erf(z / math.sqrt(2.0)))
+
+def _sigmoid(z):
+    if z > 30:
+        return 1.0
+    if z < -30:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-z))
+
+def _logit(p):
+    p = min(max(p, 1e-9), 1 - 1e-9)
+    return math.log(p / (1 - p))
+
+def _probabilities(X, need, pm, pm_pois, vol):
+    probs = []
+    for idx, x in enumerate(X):
+        z = [(x[j] - MU[j]) / SD[j] for j in range(len(x))]
+        ps = []
+        for (w, b, sigma, is_ratio) in MODELS:
+            mu = b + sum(wj * zj for wj, zj in zip(w, z))
+            den = sigma * (1.0 + GV * vol[idx])
+            zz = mu / den if is_ratio else (mu - math.log(need[idx] + 1.0)) / den
+            ps.append(_phi(zz))
+        p = _mean(ps)
+        if W_MECH > 0:
+            base = pm_pois[idx] if MECH_POIS else pm[idx]
+            p_mech = _sigmoid(MECH_A * base + MECH_B)
+            if LOGIT_BLEND:
+                p = _sigmoid((1.0 - W_MECH) * _logit(p) + W_MECH * _logit(p_mech))
+            else:
+                p = (1.0 - W_MECH) * p + W_MECH * p_mech
+        probs.append(p)
+    return probs
+
+def _week_et_q0(wk):
+    logp = {}
+    for k, (md, mm, sdd, sdm, prior) in WEEK.items():
+        lp = math.log(prior)
+        lp += -0.5 * ((wk["drift"] - md) / sdd) ** 2 - math.log(sdd)
+        lp += -0.5 * ((wk["drift_mean"] - mm) / sdm) ** 2 - math.log(sdm)
+        logp[k] = lp
+    mx = max(logp.values())
+    ex = {k: math.exp(v - mx) for k, v in logp.items()}
+    Z = sum(ex.values())
+    q = {k: ex[k] / Z for k in ex}
+    ET = sum(q[k] * TBAR[k] for k in q)
+    return ET, q.get("zero", 0.0)
+
+_W = [1.0 / math.log2(i + 2) for i in range(10)]
+_DEN = [sum(_W[:k]) for k in range(11)]
+
+def _pb_add(dist, p, kmax=11):
+    nd = [0.0] * (kmax + 1)
+    for k in range(kmax):
+        nd[k] = dist[k] * (1 - p) + (dist[k - 1] * p if k > 0 else 0.0)
+    nd[kmax] = dist[kmax] + dist[kmax - 1] * p
+    return nd
+
+def _pb_dist(ps, kmax=11):
+    dist = [1.0] + [0.0] * kmax
+    for p in ps:
+        dist = _pb_add(dist, p, kmax)
+    return dist
+
+def _mask_tables(L):
+    out = []
+    for mask in range(1 << L):
+        num = 0.0; c = 0
+        for i in range(L):
+            if mask >> i & 1:
+                num += _W[i]; c += 1
+        out.append((num, c))
+    return out
+
+_MASKS = {L: _mask_tables(L) for L in range(11)}
+
+def _expected_points(picks_p, dist_rest, pT0_rest, q0):
+    L = len(picks_p)
+    if L == 0:
+        return 5.0 * (q0 + (1 - q0) * pT0_rest)
+    total = 0.0
+    for mask, (num, c) in enumerate(_MASKS[L]):
+        prob = 1.0
+        for i in range(L):
+            prob *= picks_p[i] if (mask >> i & 1) else (1 - picks_p[i])
+        if prob <= 0:
+            continue
+        for k in range(12):
+            pk = dist_rest[k]
+            if pk <= 0:
+                continue
+            T = c + k
+            if T == 0:
+                continue
+            s = num / _DEN[max(L, min(T, 10))]
+            pts = 2.0 * ((s >= 0.2) + (s >= 0.4) + (s >= 0.6))
+            total += prob * pk * pts
+    return (1 - q0) * total
+
+def _choose(ids, probs, ET, q0):
+    order = sorted(range(len(ids)), key=lambda i: (-probs[i], ids[i]))
+    ps = [float(probs[i]) for i in order]
+    target = ET / max(1.0 - q0, 0.05) * ALPHA
+    ssum = sum(ps)
+    if ssum > 1e-12:
+        scale = (target / ssum) ** GAMMA
+        ps_c = [min(0.97, max(0.0005, v * scale)) for v in ps]
+    else:
+        ps_c = ps[:]
+    n = len(ps_c)
+    maxL = min(10, n)
+    dists = [None] * (maxL + 1)
+    d = _pb_dist(ps_c[maxL:])
+    dists[maxL] = d
+    for L in range(maxL - 1, -1, -1):
+        d = _pb_add(d, ps_c[L])
+        dists[L] = d
+    best_L = 0
+    best_v = _expected_points([], dists[0], dists[0][0], q0)
+    for L in range(1, maxL + 1):
+        v = _expected_points(ps_c[:L], dists[L], dists[L][0], q0)
+        if v > best_v + 1e-12:
+            best_v = v; best_L = L
+    return [ids[order[i]] for i in range(best_L)]
 
 def _solve(games):
-    games = _sanitize(games)
-    ids, X = compute_features(games)
+    wk, ids, X, need, pm, pm_pois, vol = _build(games)
     if not ids:
         return []
-    probs = _probabilities(X)
-    ranked = _choose(ids, probs)
-    # Final validity pass: unique eligible ids only, at most 10.
-    eligible = {g["id"] for g in games if g["visits"] < 25000}
+    probs = _probabilities(X, need, pm, pm_pois, vol)
+    ET, q0 = _week_et_q0(wk)
+    ranked = _choose(ids, probs, ET, q0)
+    # Final dedupe guard (order-preserving, capped at 10).
     out = []
     seen = set()
     for gid in ranked:
-        if gid in eligible and gid not in seen:
+        if gid not in seen:
             seen.add(gid)
             out.append(gid)
     return out[:10]
 
-
 def _run_one(in_path, out_path):
     with open(in_path, "rb") as f:
         data = json.loads(f.read().decode("utf-8-sig"))
-    games = data.get("games") if isinstance(data, dict) else []
+    if not isinstance(data, dict):
+        data = {}
+    games = data.get("games") or []
+    if not isinstance(games, list):
+        games = []
     ranked = _solve(games)
     out_dir = os.path.dirname(out_path)
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(json.dumps({"ranked": ranked}))
-
 
 def main():
     if len(sys.argv) >= 3:
@@ -664,7 +561,6 @@ def main():
         stem = name[:-3]
         _run_one(os.path.join(in_dir, name),
                  os.path.join("/output", stem + ".out"))
-
 
 if __name__ == "__main__":
     main()
