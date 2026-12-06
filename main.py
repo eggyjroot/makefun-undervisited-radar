@@ -49,15 +49,28 @@ def _ols(ts, ys):
     n = len(ys)
     if n < 2:
         return 0.0, (ys[0] if ys else 0.0), 0.0, 0.0, 0.0
-    mt = _mean(ts)
-    my = _mean(ys)
-    sxx = sum((t - mt) ** 2 for t in ts)
+    st = 0.0
+    sy = 0.0
+    stt = 0.0
+    sty = 0.0
+    syy = 0.0
+    for t, y in zip(ts, ys):
+        st += t
+        sy += y
+        stt += t * t
+        sty += t * y
+        syy += y * y
+    mt = st / n
+    my = sy / n
+    sxx = stt - st * mt
     if sxx <= 0:
         return 0.0, my, 0.0, 0.0, 0.0
-    slope = sum((t - mt) * (y - my) for t, y in zip(ts, ys)) / sxx
+    slope = (sty - st * my) / sxx
     inter = my - slope * mt
-    ss_res = sum((y - (inter + slope * t)) ** 2 for t, y in zip(ts, ys))
-    ss_tot = sum((y - my) ** 2 for y in ys)
+    ss_tot = syy - sy * my
+    ss_res = ss_tot - slope * slope * sxx
+    if ss_res < 0.0:
+        ss_res = 0.0
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
     if n > 2 and ss_res > 0:
         se = math.sqrt(ss_res / (n - 2) / sxx)
@@ -453,23 +466,54 @@ def _sigmoid(z):
     return e / (1.0 + e)
 
 
+def _flatten(node, F, T, L, R, V):
+    idx = len(F)
+    if isinstance(node, (tuple, list)):
+        F.append(node[0]); T.append(node[1]); L.append(0); R.append(0); V.append(0.0)
+        L[idx] = _flatten(node[2], F, T, L, R, V)
+        R[idx] = _flatten(node[3], F, T, L, R, V)
+    else:
+        F.append(-1); T.append(0.0); L.append(0); R.append(0); V.append(float(node))
+    return idx
+
+
+_FLAT = []
+for _mdl in MODELS:
+    _trees = []
+    for _t in _mdl[2]:
+        _F, _T, _L, _R, _V = [], [], [], [], []
+        _flatten(_t, _F, _T, _L, _R, _V)
+        _trees.append((_F, _T, _L, _R, _V))
+    _FLAT.append((_mdl[0], _mdl[1], _trees))
+
+
 def _probabilities(X):
     probs = []
+    exp = math.exp
     for x in X:
-        logits = []
-        for j, mdl in enumerate(MODELS):
-            raw = mdl[0]
-            lr = mdl[1]
-            for node in mdl[2]:
-                while isinstance(node, (tuple, list)):
-                    node = node[2] if x[node[0]] <= node[1] else node[3]
-                raw += lr * node
+        z = STACK_B + GAMMA * x[DRIFT_IDX]
+        for j, (init, lr, trees) in enumerate(_FLAT):
+            raw = init
+            for F, T, L, R, V in trees:
+                node = 0
+                f = F[0]
+                while f >= 0:
+                    node = L[node] if x[f] <= T[node] else R[node]
+                    f = F[node]
+                raw += lr * V[node]
             a, b = PLATT[j]
             v = a * raw + b
-            logits.append(-12.0 if v < -12.0 else 12.0 if v > 12.0 else v)
-        z = STACK_B + sum(w * v for w, v in zip(STACK_W, logits))
-        z += GAMMA * x[DRIFT_IDX]
-        probs.append(_sigmoid(z / TAU))
+            if v < -12.0:
+                v = -12.0
+            elif v > 12.0:
+                v = 12.0
+            z += STACK_W[j] * v
+        z /= TAU
+        if z >= 0:
+            probs.append(1.0 / (1.0 + exp(-z)) if z < 35 else 1.0)
+        else:
+            e = exp(z) if z > -35 else 0.0
+            probs.append(e / (1.0 + e))
     return probs
 
 
